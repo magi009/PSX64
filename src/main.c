@@ -357,11 +357,20 @@ int main(void)
 
     /* el RDP primero: si falta memoria, el recompilador cae al intérprete */
     rdp_ok = gpu_rdp_init();
-    if (rdp_ok) tex_pages = gpu_tex_cache_init();
     if (rdp_ok) gpu_set_hw(gpu_rdp_ops());
 
     dr = malloc(sizeof(dr_t));
     if (dr && !dr_init(dr, &cpu)) { free(dr); dr = NULL; }
+
+    /* la caché de texturas, con lo que sobre (dejando margen para el resto) */
+    if (rdp_ok) {
+        heap_stats_t hs;
+        sys_get_heap_stats(&hs);
+        long spare = (long)hs.total - (long)hs.used - 512 * 1024;
+        int pages = spare > 0 ? (int)(spare / (256 * 256 * 2)) : 0;
+        if (pages < 1) pages = 1;
+        tex_pages = gpu_tex_cache_init(pages);
+    }
 
     scan_discs();
     int choice = choose_disc();

@@ -210,6 +210,7 @@ int main(int argc, char **argv)
     if (hwenv && hwenv[0] == '1') gpu_set_hw(&hw_target_only);
     if (hwenv && hwenv[0] == '2') gpu_set_hw(&hw_fake_rdp);
     if (hwenv && hwenv[0] == '3') gpu_set_hw(&hw_fake_rdp_tex);
+    if (getenv("PSX_TEXPAGES")) gpu_tex_cache_init(atoi(getenv("PSX_TEXPAGES")));
 
     uint32_t esize = 0;
     uint8_t *exe = NULL;

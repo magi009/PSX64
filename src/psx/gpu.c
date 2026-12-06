@@ -289,26 +289,24 @@ static tc_entry_t *tc_find(const texinfo_t *t, int variant)
     uint32_t key = (uint32_t)t->depth | ((uint32_t)(t->tpx >> 6) << 2) | ((uint32_t)(t->tpy >> 8) << 6)
                  | ((uint32_t)variant << 7);
     if (t->depth < 2) key |= ((uint32_t)(t->clx >> 4) << 9) | ((uint32_t)t->cly << 15);
-    tc_entry_t *victim = NULL;
     for (int i = 0; i < TC_ENTRIES; i++) {
         tc_entry_t *e = &tc[i];
         if (e->used && e->key == key && e->tw == tw) { e->lru = ++tc_tick; return e; }
-        if (!victim || (!e->used && victim->used) || (e->used == victim->used && e->lru < victim->lru))
-            victim = e;
     }
-    if (!victim->texels) {
-        /* sin memoria para esta entrada: reutilizar la más antigua que sí tenga */
-        tc_entry_t *alt = NULL;
-        for (int i = 0; i < TC_ENTRIES; i++)
-            if (tc[i].texels && (!alt || tc[i].lru < alt->lru)) alt = &tc[i];
-        if (!alt && !tc_nomem) {
-            victim->texels = malloc(256 * 256 * 2);
-            if (!victim->texels) tc_nomem = true;
-            else alt = victim;
+    /* víctima: una entrada libre con memoria; si no, pedir memoria para una
+     * libre; si no, la de uso más antiguo */
+    tc_entry_t *victim = NULL;
+    for (int i = 0; i < TC_ENTRIES && !victim; i++)
+        if (!tc[i].used && tc[i].texels) victim = &tc[i];
+    for (int i = 0; i < TC_ENTRIES && !victim && !tc_nomem; i++)
+        if (!tc[i].texels) {
+            tc[i].texels = malloc(256 * 256 * 2);
+            if (tc[i].texels) victim = &tc[i];
+            else tc_nomem = true;
         }
-        if (!alt) { gpu_tex_stat[GPU_TEX_NOMEM]++; return NULL; }
-        victim = alt;
-    }
+    for (int i = 0; i < TC_ENTRIES; i++)
+        if (!victim || (tc[i].texels && tc[i].lru < victim->lru)) victim = tc[i].texels ? &tc[i] : victim;
+    if (!victim || !victim->texels) { gpu_tex_stat[GPU_TEX_NOMEM]++; return NULL; }
     victim->used = true;
     victim->key = key;
     victim->tw = tw;
@@ -355,13 +353,14 @@ static bool tc_get(const texinfo_t *t, int variant, int u0, int v0, int u1, int 
 uint32_t gpu_tex_stat[GPU_TEX_STATS];
 
 /* Reservar la caché de antemano (antes que el recompilador se quede la memoria) */
-int gpu_tex_cache_init(void)
+int gpu_tex_cache_init(int max_pages)
 {
     int n = 0;
-    for (int i = 0; i < TC_ENTRIES; i++) {
+    for (int i = 0; i < TC_ENTRIES && n < max_pages; i++) {
         if (!tc[i].texels) tc[i].texels = malloc(256 * 256 * 2);
         if (tc[i].texels) n++;
     }
+    tc_nomem = true;   /* no pedir más memoria durante el juego */
     return n;
 }
 
