@@ -47,7 +47,15 @@ uint32_t gpu_hw_prims_count(void);
  * Cada función devuelve false si no puede dibujar la primitiva; entonces
  * se dibuja por software sobre 'target' (tras esperar al hardware).
  */
-typedef struct { int x, y; uint8_t r, g, b; } gpu_hw_vtx_t;
+typedef struct { int x, y; uint8_t r, g, b; int u, v; } gpu_hw_vtx_t;
+
+/* Textura ya convertida: página de 256x256 texels RGBA5551 (fila = 256).
+ * Bit 0 (alfa) = 1 si el texel se dibuja en esta pasada. Sólo es válida la
+ * zona u0..u1, v0..v1 (inclusiva). */
+typedef struct {
+    const uint16_t *texels;
+    int u0, v0, u1, v1;
+} gpu_hw_tex_t;
 
 typedef struct {
     bool semi;              /* semitransparencia activa */
@@ -61,7 +69,16 @@ typedef struct {
     bool (*fill)(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b);
     void (*sync)(void);     /* esperar a que el hardware termine */
     uint16_t *target;       /* 1024x512, formato N64 */
+    /* Con textura. raw: sin modular por el color. d->semi: mezclar todos los
+     * texels visibles (gpu.c ya separa opacos y semitransparentes). */
+    bool (*tex_triangle)(const gpu_hw_vtx_t v[3], bool shaded, bool raw,
+                         const gpu_hw_tex_t *t, const gpu_hw_draw_t *d);
+    bool (*tex_rect)(int x, int y, int w, int h, int u, int v, uint8_t r, uint8_t g, uint8_t b,
+                     bool raw, const gpu_hw_tex_t *t, const gpu_hw_draw_t *d);
 } gpu_hw_ops_t;
+
+/* Estadística: primitivas con textura dibujadas por el hardware */
+uint32_t  gpu_hw_tex_count(void);
 
 void      gpu_set_hw(const gpu_hw_ops_t *ops);   /* NULL = sólo software */
 uint16_t *gpu_hw_target(void);                   /* NULL si no hay backend */

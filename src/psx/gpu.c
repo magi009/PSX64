@@ -18,6 +18,7 @@ static const gpu_hw_ops_t *hw;   /* backend de hardware (o NULL) */
 static uint16_t *tgt;            /* destino de dibujo en formato N64 (o NULL) */
 static bool hw_dirty;            /* el hardware puede tener trabajo pendiente */
 static uint32_t hw_prims;
+static void tc_clear(void);
 
 void gpu_hw_sync(void)
 {
@@ -33,11 +34,14 @@ void gpu_set_hw(const gpu_hw_ops_t *ops)
     hw = ops;
     tgt = ops ? ops->target : NULL;
     hw_dirty = false;
+    tc_clear();
     if (tgt && vram)   /* copiar lo que ya hay para no perder la imagen */
         for (int i = 0; i < VRAM_W * VRAM_H; i++) tgt[i] = gpu_ps1_to_n64(vram[i]);
 }
 
 static inline void hw_used(void) { hw_dirty = true; hw_prims++; }
+static uint32_t hw_tex_prims;
+uint32_t gpu_hw_tex_count(void) { return hw_tex_prims; }
 
 static inline void hw_draw_state(gpu_hw_draw_t *d, bool semi, int semi_mode);
 
@@ -116,6 +120,7 @@ void gpu_reset(void)
     g.dma_dir = 0;
     g.irq = false;
     g.gp0_count = g.prims = 0;
+    tc_clear();
 }
 
 uint32_t gpu_gp0_count(void) { return g.gp0_count; }
@@ -218,6 +223,129 @@ static void texinfo_from_page(texinfo_t *t, uint32_t page, uint32_t clut)
 }
 
 /* ---------------------------------------------------------------- */
+/* Caché de texturas para el hardware                               */
+/*
+ * Cada entrada es una página de textura (256x256) con su CLUT, convertida a
+ * RGBA5551 por bloques de 32x32 sólo cuando se usan. Variantes:
+ *   0: visible todo texel != 0
+ *   1: sólo los opacos (bit 15 = 0)        } primitivas semitransparentes:
+ *   2: sólo los semitransparentes (bit 15) } dos pasadas
+ * Se invalida cuando se escribe en la VRAM de la página o de su CLUT.
+ */
+#ifdef N64
+#include <libdragon.h>
+#define TC_FLUSH(p, n) data_cache_hit_writeback((p), (n))
+#else
+#define TC_FLUSH(p, n) ((void)(p), (void)(n))
+#endif
+#define TC_ENTRIES 8
+
+typedef struct {
+    bool used;
+    uint32_t key, lru;
+    uint64_t valid;          /* bloques de 32x32 ya convertidos */
+    texinfo_t t;
+    int variant;
+    uint16_t *texels;
+} tc_entry_t;
+
+static tc_entry_t tc[TC_ENTRIES];
+static uint32_t tc_tick;
+static bool tc_nomem;
+
+static void tc_clear(void)
+{
+    for (int i = 0; i < TC_ENTRIES; i++) { tc[i].used = false; tc[i].valid = 0; }
+}
+
+static bool overlap1(int a0, int alen, int b0, int blen, int mod)
+{
+    /* intervalos [a0, a0+alen) y [b0, b0+blen) en un espacio circular */
+    for (int k = -1; k <= 1; k++) {
+        int s = a0 + k * mod;
+        if (s < b0 + blen && b0 < s + alen) return true;
+    }
+    return false;
+}
+
+static void tc_invalidate(int x, int y, int w, int h)
+{
+    for (int i = 0; i < TC_ENTRIES; i++) {
+        tc_entry_t *e = &tc[i];
+        if (!e->used) continue;
+        int pw = 64 << e->t.depth;           /* ancho en halfwords: 64/128/256 */
+        if (pw > 256) pw = 256;
+        bool hit = overlap1(e->t.tpx, pw, x, w, VRAM_W) && overlap1(e->t.tpy, 256, y, h, VRAM_H);
+        if (!hit && e->t.depth < 2)
+            hit = overlap1(e->t.clx, e->t.depth ? 256 : 16, x, w, VRAM_W) && overlap1(e->t.cly, 1, y, h, VRAM_H);
+        if (hit) { e->used = false; e->valid = 0; }
+    }
+}
+
+static tc_entry_t *tc_find(const texinfo_t *t, int variant)
+{
+    uint32_t key = (uint32_t)t->depth | ((uint32_t)(t->tpx >> 6) << 2) | ((uint32_t)(t->tpy >> 8) << 6)
+                 | ((uint32_t)variant << 7);
+    if (t->depth < 2) key |= ((uint32_t)(t->clx >> 4) << 9) | ((uint32_t)t->cly << 15);
+    tc_entry_t *victim = NULL;
+    for (int i = 0; i < TC_ENTRIES; i++) {
+        tc_entry_t *e = &tc[i];
+        if (e->used && e->key == key) { e->lru = ++tc_tick; return e; }
+        if (!victim || (!e->used && victim->used) || (e->used == victim->used && e->lru < victim->lru))
+            victim = e;
+    }
+    if (!victim->texels) {
+        if (tc_nomem) return NULL;
+        victim->texels = malloc(256 * 256 * 2);
+        if (!victim->texels) { tc_nomem = true; return NULL; }
+    }
+    victim->used = true;
+    victim->key = key;
+    victim->lru = ++tc_tick;
+    victim->valid = 0;
+    victim->t = *t;
+    if (t->depth == 2) victim->t.clx = victim->t.cly = 0;
+    victim->variant = variant;
+    return victim;
+}
+
+static void tc_convert_block(tc_entry_t *e, int bx, int by)
+{
+    for (int j = 0; j < 32; j++) {
+        int v = by * 32 + j;
+        uint16_t *row = &e->texels[v * 256 + bx * 32];
+        for (int i = 0; i < 32; i++) {
+            uint16_t c = texel(&e->t, bx * 32 + i, v);
+            bool vis = c != 0;
+            if (e->variant == 1) vis = vis && !(c & 0x8000);
+            else if (e->variant == 2) vis = vis && (c & 0x8000);
+            row[i] = vis ? (uint16_t)(gpu_ps1_to_n64(c & 0x7FFF) | 1) : 0;
+        }
+        TC_FLUSH(row, 64);
+    }
+}
+
+/* Prepara la zona u0..u1, v0..v1 de la textura; NULL si no hay memoria */
+static bool tc_get(const texinfo_t *t, int variant, int u0, int v0, int u1, int v1, gpu_hw_tex_t *out)
+{
+    tc_entry_t *e = tc_find(t, variant);
+    if (!e) return false;
+    for (int by = v0 >> 5; by <= v1 >> 5; by++)
+        for (int bx = u0 >> 5; bx <= u1 >> 5; bx++) {
+            uint64_t bit = 1ull << (by * 8 + bx);
+            if (!(e->valid & bit)) { tc_convert_block(e, bx, by); e->valid |= bit; }
+        }
+    out->texels = e->texels;
+    out->u0 = u0; out->v0 = v0; out->u1 = u1; out->v1 = v1;
+    return true;
+}
+
+static inline bool hw_tex_ok(void)
+{
+    return hw && !g.mask_check && !g.mask_set && !g.tw_mx && !g.tw_my;
+}
+
+/* ---------------------------------------------------------------- */
 /* Triángulos                                                       */
 
 typedef struct { int x, y, r, g, b, u, v; } vtx_t;
@@ -266,13 +394,51 @@ static void draw_tri(const vtx_t *a, const vtx_t *b, const vtx_t *c, const prim_
         }
         if (maxx - minx >= 1024 || maxy - miny >= 512) return;
         gpu_hw_vtx_t hv[3] = {
-            { a->x, a->y, (uint8_t)a->r, (uint8_t)a->g, (uint8_t)a->b },
-            { b->x, b->y, (uint8_t)b->r, (uint8_t)b->g, (uint8_t)b->b },
-            { c->x, c->y, (uint8_t)c->r, (uint8_t)c->g, (uint8_t)c->b },
+            { a->x, a->y, (uint8_t)a->r, (uint8_t)a->g, (uint8_t)a->b, 0, 0 },
+            { b->x, b->y, (uint8_t)b->r, (uint8_t)b->g, (uint8_t)b->b, 0, 0 },
+            { c->x, c->y, (uint8_t)c->r, (uint8_t)c->g, (uint8_t)c->b, 0, 0 },
         };
         gpu_hw_draw_t d;
         hw_draw_state(&d, p->semi, p->semi_mode);
         if (hw->triangle(hv, p->shaded, &d)) { hw_used(); return; }
+    }
+    if (p->textured && hw_tex_ok() && hw->tex_triangle) {
+        int minx = a->x, maxx = a->x, miny = a->y, maxy = a->y;
+        int umin = a->u, umax = a->u, vmin = a->v, vmax = a->v;
+        const vtx_t *vv[2] = { b, c };
+        for (int i = 0; i < 2; i++) {
+            if (vv[i]->x < minx) minx = vv[i]->x;
+            if (vv[i]->x > maxx) maxx = vv[i]->x;
+            if (vv[i]->y < miny) miny = vv[i]->y;
+            if (vv[i]->y > maxy) maxy = vv[i]->y;
+            if (vv[i]->u < umin) umin = vv[i]->u;
+            if (vv[i]->u > umax) umax = vv[i]->u;
+            if (vv[i]->v < vmin) vmin = vv[i]->v;
+            if (vv[i]->v > vmax) vmax = vv[i]->v;
+        }
+        if (maxx - minx >= 1024 || maxy - miny >= 512) return;
+        gpu_hw_vtx_t hv[3] = {
+            { a->x, a->y, (uint8_t)a->r, (uint8_t)a->g, (uint8_t)a->b, a->u, a->v },
+            { b->x, b->y, (uint8_t)b->r, (uint8_t)b->g, (uint8_t)b->b, b->u, b->v },
+            { c->x, c->y, (uint8_t)c->r, (uint8_t)c->g, (uint8_t)c->b, c->u, c->v },
+        };
+        gpu_hw_tex_t tx;
+        gpu_hw_draw_t d;
+        if (!p->semi) {
+            hw_draw_state(&d, false, 0);
+            if (tc_get(&p->tex, 0, umin, vmin, umax, vmax, &tx) &&
+                hw->tex_triangle(hv, p->shaded, p->raw, &tx, &d)) { hw_used(); hw_tex_prims++; return; }
+        } else {
+            hw_draw_state(&d, false, 0);
+            if (tc_get(&p->tex, 1, umin, vmin, umax, vmax, &tx) &&
+                hw->tex_triangle(hv, p->shaded, p->raw, &tx, &d)) {
+                hw_draw_state(&d, true, p->semi_mode);
+                if (tc_get(&p->tex, 2, umin, vmin, umax, vmax, &tx))
+                    hw->tex_triangle(hv, p->shaded, p->raw, &tx, &d);
+                hw_used(); hw_tex_prims++;
+                return;
+            }
+        }
     }
     gpu_hw_sync();
     if (area < 0) { const vtx_t *t = v1; v1 = v2; v2 = t; area = -area; }
@@ -430,6 +596,21 @@ static void cmd_rect(void)
         hw_draw_state(&d, semi, semi_mode);
         if (hw->rect(x0, y0, w, h, (uint8_t)r, (uint8_t)gg, (uint8_t)bb, &d)) { hw_used(); g.prims++; return; }
     }
+    if (textured && hw_tex_ok() && hw->tex_rect && w > 0 && h > 0 && u0 + w <= 256 && v0 + h <= 256) {
+        gpu_hw_tex_t tx;
+        gpu_hw_draw_t d;
+        hw_draw_state(&d, false, 0);
+        if (tc_get(&t, semi ? 1 : 0, u0, v0, u0 + w - 1, v0 + h - 1, &tx) &&
+            hw->tex_rect(x0, y0, w, h, u0, v0, (uint8_t)r, (uint8_t)gg, (uint8_t)bb, raw, &tx, &d)) {
+            if (semi) {
+                hw_draw_state(&d, true, semi_mode);
+                if (tc_get(&t, 2, u0, v0, u0 + w - 1, v0 + h - 1, &tx))
+                    hw->tex_rect(x0, y0, w, h, u0, v0, (uint8_t)r, (uint8_t)gg, (uint8_t)bb, raw, &tx, &d);
+            }
+            hw_used(); hw_tex_prims++; g.prims++;
+            return;
+        }
+    }
     gpu_hw_sync();
 
     for (int y = 0; y < h; y++) {
@@ -522,6 +703,7 @@ static void cmd_copy(void)
     int w = (int)(((g.fifo[3] & 0xFFFF) - 1) & 0x3FF) + 1;
     int h = (int)((((g.fifo[3] >> 16) & 0xFFFF) - 1) & 0x1FF) + 1;
     gpu_hw_sync();
+    tc_invalidate(dx, dy, w, h);
     copy_buf(vram, sx, sy, dx, dy, w, h, false);
     if (tgt) copy_buf(tgt, sx, sy, dx, dy, w, h, true);
 }
@@ -535,6 +717,7 @@ static void start_transfer(int mode)
     g.th = (int)((((g.fifo[2] >> 16) & 0xFFFF) - 1) & 0x1FF) + 1;
     g.cx = g.cy = 0;
     g.mode = mode;
+    if (mode == T_TO_VRAM) tc_invalidate(g.tx, g.ty, g.tw, g.th);
 }
 
 static void transfer_pixel_in(uint16_t c)

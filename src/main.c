@@ -288,10 +288,15 @@ static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
 {
     if (overlay == 0) return;
     char line[80];
+    /* "RDP+T": también las texturas van por el RDP */
+    static uint32_t last_tex;
+    uint32_t tex = gpu_hw_tex_count();
+    bool tex_hw = tex != last_tex;
+    last_tex = tex;
     graphics_set_color(0xFFFFFFFF, 0);
     graphics_draw_box(fb, 0, 0, SCREEN_W, 10, graphics_make_color(0, 0, 0, 255));
     snprintf(line, sizeof(line), "%s %s %lu%% %s%lu%s",
-             (dr && use_dr) ? "RECOMP" : "INTERP", gpu_hw_target() ? "RDP" : "SW",
+             (dr && use_dr) ? "RECOMP" : "INTERP", gpu_hw_target() ? (tex_hw ? "RDP+T" : "RDP") : "SW",
              (unsigned long)speed_pct, disc ? "CD " : "SIN CD ",
              (unsigned long)cdrom_sectors_read(), paused ? " PAUSA" : "");
     graphics_draw_text(fb, 2, 1, line);

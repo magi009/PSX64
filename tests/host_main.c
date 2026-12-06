@@ -82,8 +82,75 @@ static bool fake_fill(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t 
 
 static void fake_sync(void) {}
 
-static gpu_hw_ops_t hw_target_only = { NULL, NULL, NULL, fake_sync, hw_target };
-static gpu_hw_ops_t hw_fake_rdp = { fake_tri, fake_rect, fake_fill, fake_sync, hw_target };
+/* Con textura: misma lógica que el RDP (texels ya convertidos, alfa = visible) */
+static int clamp255(int v) { return v > 255 ? 255 : v; }
+static void fake_tex_put(int x, int y, uint16_t tn, int r, int g, int b, bool raw, const gpu_hw_draw_t *d)
+{
+    if (x < d->da_x1 || x > d->da_x2 || y < d->da_y1 || y > d->da_y2) return;
+    if (!(tn & 1)) return;
+    uint16_t c = gpu_n64_to_ps1(tn) & 0x7FFF;
+    int tr = (c & 31), tg = (c >> 5) & 31, tb = (c >> 10) & 31;
+    if (!raw) {   /* como el RDP: color * min(2c,255)/255 */
+        tr = tr * clamp255(r * 2) / 255; tg = tg * clamp255(g * 2) / 255; tb = tb * clamp255(b * 2) / 255;
+    }
+    uint16_t *dst = &hw_target[(y & 511) * VRAM_W + (x & 1023)];
+    if (d->semi) {
+        uint16_t bg = gpu_n64_to_ps1(*dst);
+        int br = bg & 31, bgg = (bg >> 5) & 31, bb = (bg >> 10) & 31;
+        int m = d->semi_mode;
+        #define BL(B, F) (m == 0 ? ((B) + (F)) / 2 : m == 1 ? ((B) + (F) > 31 ? 31 : (B) + (F)) : \
+                         m == 2 ? ((B) + (F)) / 2 : ((B) + (F) / 4 > 31 ? 31 : (B) + (F) / 4))
+        tr = BL(br, tr); tg = BL(bgg, tg); tb = BL(bb, tb);
+        #undef BL
+    }
+    *dst = gpu_ps1_to_n64((uint16_t)(tr | (tg << 5) | (tb << 10)));
+}
+
+static bool fake_tex_tri(const gpu_hw_vtx_t v[3], bool shaded, bool raw, const gpu_hw_tex_t *t, const gpu_hw_draw_t *d)
+{
+    long area = (long)(v[1].x - v[0].x) * (v[2].y - v[0].y) - (long)(v[2].x - v[0].x) * (v[1].y - v[0].y);
+    if (!area) return true;
+    long A = area < 0 ? -area : area;
+    int minx = v[0].x, maxx = v[0].x, miny = v[0].y, maxy = v[0].y;
+    for (int i = 1; i < 3; i++) {
+        if (v[i].x < minx) minx = v[i].x;
+        if (v[i].x > maxx) maxx = v[i].x;
+        if (v[i].y < miny) miny = v[i].y;
+        if (v[i].y > maxy) maxy = v[i].y;
+    }
+    for (int y = miny; y <= maxy; y++)
+        for (int x = minx; x <= maxx; x++) {
+            long w0 = (long)(v[2].x - v[1].x) * (y - v[1].y) - (long)(v[2].y - v[1].y) * (x - v[1].x);
+            long w1 = (long)(v[0].x - v[2].x) * (y - v[2].y) - (long)(v[0].y - v[2].y) * (x - v[2].x);
+            long w2 = (long)(v[1].x - v[0].x) * (y - v[0].y) - (long)(v[1].y - v[0].y) * (x - v[0].x);
+            if (area < 0) { w0 = -w0; w1 = -w1; w2 = -w2; }
+            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+            int u = (int)((w0 * v[0].u + w1 * v[1].u + w2 * v[2].u + A / 2) / A);
+            int vv = (int)((w0 * v[0].v + w1 * v[1].v + w2 * v[2].v + A / 2) / A);
+            if (u < t->u0) u = t->u0;
+            if (u > t->u1) u = t->u1;
+            if (vv < t->v0) vv = t->v0;
+            if (vv > t->v1) vv = t->v1;
+            int r = shaded ? (int)((w0 * v[0].r + w1 * v[1].r + w2 * v[2].r) / A) : v[0].r;
+            int g = shaded ? (int)((w0 * v[0].g + w1 * v[1].g + w2 * v[2].g) / A) : v[0].g;
+            int b = shaded ? (int)((w0 * v[0].b + w1 * v[1].b + w2 * v[2].b) / A) : v[0].b;
+            fake_tex_put(x, y, t->texels[vv * 256 + u], r, g, b, raw, d);
+        }
+    return true;
+}
+
+static bool fake_tex_rect(int x, int y, int w, int h, int u, int v, uint8_t r, uint8_t g, uint8_t b,
+                          bool raw, const gpu_hw_tex_t *t, const gpu_hw_draw_t *d)
+{
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            fake_tex_put(x + i, y + j, t->texels[(v + j) * 256 + u + i], r, g, b, raw, d);
+    return true;
+}
+
+static gpu_hw_ops_t hw_target_only = { NULL, NULL, NULL, fake_sync, hw_target, NULL, NULL };
+static gpu_hw_ops_t hw_fake_rdp = { fake_tri, fake_rect, fake_fill, fake_sync, hw_target, NULL, NULL };
+static gpu_hw_ops_t hw_fake_rdp_tex = { fake_tri, fake_rect, fake_fill, fake_sync, hw_target, fake_tex_tri, fake_tex_rect };
 
 static void write_ppm(const char *path, int x0, int y0, int w, int h)
 {
@@ -142,6 +209,7 @@ int main(int argc, char **argv)
     const char *hwenv = getenv("PSX_HW");
     if (hwenv && hwenv[0] == '1') gpu_set_hw(&hw_target_only);
     if (hwenv && hwenv[0] == '2') gpu_set_hw(&hw_fake_rdp);
+    if (hwenv && hwenv[0] == '3') gpu_set_hw(&hw_fake_rdp_tex);
 
     uint32_t esize = 0;
     uint8_t *exe = NULL;
@@ -238,8 +306,8 @@ int main(int argc, char **argv)
         write_ppm(path, d.x, d.y, d.w, d.h);
         snprintf(path, sizeof(path), "%s_vram.ppm", argv[4]);
         write_ppm(path, 0, 0, VRAM_W, VRAM_H);
-        fprintf(stderr, "pantalla: %s x=%d y=%d %dx%d%s, primitivas %u (hardware %u)\n", d.enabled ? "activa" : "apagada",
-                d.x, d.y, d.w, d.h, d.rgb24 ? " 24bit" : "", gpu_prims_count(), gpu_hw_prims_count());
+        fprintf(stderr, "pantalla: %s x=%d y=%d %dx%d%s, primitivas %u (hardware %u, con textura %u)\n", d.enabled ? "activa" : "apagada",
+                d.x, d.y, d.w, d.h, d.rgb24 ? " 24bit" : "", gpu_prims_count(), gpu_hw_prims_count(), gpu_hw_tex_count());
     }
     fprintf(stderr, "\n--- %llu instrucciones, PC=%08X, GP0=%u, E/S sin manejar: %u lect / %u escr (última %08X), GTE: %u ---\n",
             (unsigned long long)cpu.instr_count, cpu.pc, gpu_gp0_count(),
