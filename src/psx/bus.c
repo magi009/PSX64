@@ -42,6 +42,7 @@ void psx_bus_reset(psx_bus_t *b)
     memset(b->ram, 0, PSX_RAM_SIZE);
     memset(b->scratch, 0, sizeof(b->scratch));
     b->i_stat = b->i_mask = 0;
+    b->irq_dirty = true;
     memset(b->memctl, 0, sizeof(b->memctl));
     b->ram_size = 0x00000B88;
     b->cache_ctl = 0;
@@ -69,6 +70,7 @@ bool psx_bus_load_bios(psx_bus_t *b, const uint8_t *data, uint32_t size)
 void psx_bus_irq(psx_bus_t *b, int irq)
 {
     b->i_stat |= 1u << irq;
+    b->irq_dirty = true;
 }
 
 /* ---------------------------------------------------------------- */
@@ -321,8 +323,8 @@ static void io_write(psx_bus_t *b, uint32_t pa, uint32_t v, int size)
     if (off < 0x24) { b->memctl[off >> 2] = v; return; }
     if (off >= 0x40 && off < 0x60) return;     /* Pad / SIO */
     if (off == 0x60) { b->ram_size = v; return; }
-    if (off == 0x70) { b->i_stat &= v; return; }
-    if (off == 0x74) { b->i_mask = v & 0x7FF; return; }
+    if (off == 0x70) { b->i_stat &= v; b->irq_dirty = true; return; }
+    if (off == 0x74) { b->i_mask = v & 0x7FF; b->irq_dirty = true; return; }
     if (off >= 0x80 && off < 0x100) { dma_write(b, (off - 0x80) & ~3u, v); return; }
     if (off >= 0x100 && off < 0x130) { timer_write(b, (off - 0x100) & ~3u, v); return; }
     if (off >= 0x800 && off < 0x804) return;   /* CD-ROM (stub) */

@@ -11,7 +11,11 @@
  *   - BLTZAL/BGEZAL: el enlace se decide con (rt & 0x1E) == 0x10.
  */
 #include "cpu.h"
+#include "endian.h"
 #include <string.h>
+
+#define likely(x)   __builtin_expect(!!(x), 1)
+#define unlikely(x) __builtin_expect(!!(x), 0)
 
 #define SR    c->cop0[COP0_SR]
 #define CAUSE c->cop0[COP0_CAUSE]
@@ -36,6 +40,8 @@ void psx_cpu_reset(psx_cpu_t *c)
     c->ld_reg = c->ld_val = 0;
     c->dl_reg = c->dl_val = 0;
     c->branch = c->delay_slot = false;
+    c->check_hooks = true;
+    c->bus->irq_dirty = true;
     c->cop0[COP0_PRID] = 0x00000002u;
     c->cop0[COP0_SR] = 0x00400000u; /* BEV=1 */
     c->instr_count = 0;
@@ -83,6 +89,8 @@ static void exception(psx_cpu_t *c, uint32_t code)
     c->pc = handler;
     c->next_pc = handler + 4;
     c->branch = false;
+    c->check_hooks = true;
+    c->bus->irq_dirty = true;   /* SR cambió */
     c->last_exception = code;
 }
 
@@ -107,9 +115,56 @@ static inline bool check_align(psx_cpu_t *c, uint32_t addr, uint32_t mask, uint3
     return true;
 }
 
-static inline void store32(psx_cpu_t *c, uint32_t a, uint32_t v) { if (!cache_isolated(c)) psx_bus_write32(c->bus, a, v); }
-static inline void store16(psx_cpu_t *c, uint32_t a, uint16_t v) { if (!cache_isolated(c)) psx_bus_write16(c->bus, a, v); }
-static inline void store8 (psx_cpu_t *c, uint32_t a, uint8_t v)  { if (!cache_isolated(c)) psx_bus_write8(c->bus, a, v); }
+/* Caminos rápidos: RAM principal y scratchpad se acceden en línea; el resto
+ * (E/S, BIOS, expansión) pasa por el bus. */
+#define FAST_RAM(pa)     (likely((pa) < 0x00800000u))
+#define FAST_SCRATCH(pa) (((pa) & 0xFFFFFC00u) == 0x1F800000u)
+
+static inline uint32_t load32(psx_cpu_t *c, uint32_t a)
+{
+    uint32_t pa = psx_phys(a);
+    if (FAST_RAM(pa)) return mem_r32(c->bus->ram, pa & 0x1FFFFF);
+    if (FAST_SCRATCH(pa)) return mem_r32(c->bus->scratch, pa & 0x3FF);
+    return psx_bus_read32(c->bus, a);
+}
+static inline uint16_t load16(psx_cpu_t *c, uint32_t a)
+{
+    uint32_t pa = psx_phys(a);
+    if (FAST_RAM(pa)) return mem_r16(c->bus->ram, pa & 0x1FFFFF);
+    if (FAST_SCRATCH(pa)) return mem_r16(c->bus->scratch, pa & 0x3FF);
+    return psx_bus_read16(c->bus, a);
+}
+static inline uint8_t load8(psx_cpu_t *c, uint32_t a)
+{
+    uint32_t pa = psx_phys(a);
+    if (FAST_RAM(pa)) return mem_r8(c->bus->ram, pa & 0x1FFFFF);
+    if (FAST_SCRATCH(pa)) return mem_r8(c->bus->scratch, pa & 0x3FF);
+    return psx_bus_read8(c->bus, a);
+}
+static inline void store32(psx_cpu_t *c, uint32_t a, uint32_t v)
+{
+    if (unlikely(cache_isolated(c))) return;
+    uint32_t pa = psx_phys(a);
+    if (FAST_RAM(pa)) { mem_w32(c->bus->ram, pa & 0x1FFFFF, v); return; }
+    if (FAST_SCRATCH(pa)) { mem_w32(c->bus->scratch, pa & 0x3FF, v); return; }
+    psx_bus_write32(c->bus, a, v);
+}
+static inline void store16(psx_cpu_t *c, uint32_t a, uint16_t v)
+{
+    if (unlikely(cache_isolated(c))) return;
+    uint32_t pa = psx_phys(a);
+    if (FAST_RAM(pa)) { mem_w16(c->bus->ram, pa & 0x1FFFFF, v); return; }
+    if (FAST_SCRATCH(pa)) { mem_w16(c->bus->scratch, pa & 0x3FF, v); return; }
+    psx_bus_write16(c->bus, a, v);
+}
+static inline void store8(psx_cpu_t *c, uint32_t a, uint8_t v)
+{
+    if (unlikely(cache_isolated(c))) return;
+    uint32_t pa = psx_phys(a);
+    if (FAST_RAM(pa)) { mem_w8(c->bus->ram, pa & 0x1FFFFF, v); return; }
+    if (FAST_SCRATCH(pa)) { mem_w8(c->bus->scratch, pa & 0x3FF, v); return; }
+    psx_bus_write8(c->bus, a, v);
+}
 
 /* ---------------------------------------------------------------- */
 /* Saltos                                                           */
@@ -142,11 +197,13 @@ static void op_cop0(psx_cpu_t *c, uint32_t ins)
         case COP0_PRID: case COP0_BADVADDR: break; /* sólo lectura */
         default: c->cop0[rd] = v; break;
         }
+        c->bus->irq_dirty = true;
         break;
     }
     case 0x10:
         if ((ins & 0x3F) == 0x10) { /* RFE */
             SR = (SR & ~0xFu) | ((SR >> 2) & 0xFu);
+            c->bus->irq_dirty = true;
         } else {
             exception(c, EXC_RI);
         }
@@ -313,15 +370,15 @@ static void execute(psx_cpu_t *c, uint32_t ins)
     case 0x13: exception_cop(c, 3); break;
 
     case 0x20: /* LB */
-        set_load(c, rt, (uint32_t)(int32_t)(int8_t)psx_bus_read8(c->bus, addr));
+        set_load(c, rt, (uint32_t)(int32_t)(int8_t)load8(c, addr));
         break;
     case 0x21: /* LH */
         if (check_align(c, addr, 1, EXC_ADEL))
-            set_load(c, rt, (uint32_t)(int32_t)(int16_t)psx_bus_read16(c->bus, addr));
+            set_load(c, rt, (uint32_t)(int32_t)(int16_t)load16(c, addr));
         break;
     case 0x22: { /* LWL */
         uint32_t cur = (rt == c->dl_reg) ? c->dl_val : t;
-        uint32_t w = psx_bus_read32(c->bus, addr & ~3u);
+        uint32_t w = load32(c, addr & ~3u);
         uint32_t v;
         switch (addr & 3) {
         case 0: v = (cur & 0x00FFFFFFu) | (w << 24); break;
@@ -334,16 +391,16 @@ static void execute(psx_cpu_t *c, uint32_t ins)
     }
     case 0x23: /* LW */
         if (check_align(c, addr, 3, EXC_ADEL))
-            set_load(c, rt, psx_bus_read32(c->bus, addr));
+            set_load(c, rt, load32(c, addr));
         break;
-    case 0x24: set_load(c, rt, psx_bus_read8(c->bus, addr)); break;                  /* LBU */
+    case 0x24: set_load(c, rt, load8(c, addr)); break;                  /* LBU */
     case 0x25: /* LHU */
         if (check_align(c, addr, 1, EXC_ADEL))
-            set_load(c, rt, psx_bus_read16(c->bus, addr));
+            set_load(c, rt, load16(c, addr));
         break;
     case 0x26: { /* LWR */
         uint32_t cur = (rt == c->dl_reg) ? c->dl_val : t;
-        uint32_t w = psx_bus_read32(c->bus, addr & ~3u);
+        uint32_t w = load32(c, addr & ~3u);
         uint32_t v;
         switch (addr & 3) {
         case 0: v = w; break;
@@ -358,7 +415,7 @@ static void execute(psx_cpu_t *c, uint32_t ins)
     case 0x29: if (check_align(c, addr, 1, EXC_ADES)) store16(c, addr, (uint16_t)t); break; /* SH */
     case 0x2A: { /* SWL */
         uint32_t a = addr & ~3u;
-        uint32_t m = psx_bus_read32(c->bus, a), v;
+        uint32_t m = load32(c, a), v;
         switch (addr & 3) {
         case 0: v = (m & 0xFFFFFF00u) | (t >> 24); break;
         case 1: v = (m & 0xFFFF0000u) | (t >> 16); break;
@@ -371,7 +428,7 @@ static void execute(psx_cpu_t *c, uint32_t ins)
     case 0x2B: if (check_align(c, addr, 3, EXC_ADES)) store32(c, addr, t); break;    /* SW */
     case 0x2E: { /* SWR */
         uint32_t a = addr & ~3u;
-        uint32_t m = psx_bus_read32(c->bus, a), v;
+        uint32_t m = load32(c, a), v;
         switch (addr & 3) {
         case 0: v = t; break;
         case 1: v = (m & 0x000000FFu) | (t << 8); break;
@@ -386,7 +443,7 @@ static void execute(psx_cpu_t *c, uint32_t ins)
         break;
     case 0x32: /* LWC2 (GTE, stub) */
         if (!(SR & (1u << 30))) { exception_cop(c, 2); break; }
-        if (check_align(c, addr, 3, EXC_ADEL)) { (void)psx_bus_read32(c->bus, addr); c->gte_warned++; }
+        if (check_align(c, addr, 3, EXC_ADEL)) { (void)load32(c, addr); c->gte_warned++; }
         break;
     case 0x38: case 0x39: case 0x3B: /* SWC0/1/3 */
         exception_cop(c, op & 3);
@@ -456,53 +513,76 @@ static inline void hooks(psx_cpu_t *c)
     }
 }
 
-uint32_t psx_cpu_step(psx_cpu_t *c)
+static inline uint32_t fetch(psx_cpu_t *c, uint32_t pc)
+{
+    uint32_t pa = psx_phys(pc);
+    if (FAST_RAM(pa)) return mem_r32(c->bus->ram, pa & 0x1FFFFF);
+    if ((pa & 0xFFF80000u) == 0x1FC00000u) return mem_r32(c->bus->bios, pa & 0x7FFFF);
+    return psx_bus_read32(c->bus, pc);
+}
+
+static inline __attribute__((always_inline)) void step_inner(psx_cpu_t *c)
 {
     /* La carga emitida por la instrucción anterior queda pendiente */
     c->dl_reg = c->ld_reg;
     c->dl_val = c->ld_val;
     c->ld_reg = 0;
 
+    /* Si la instrucción anterior estaba en un delay slot, el PC actual es
+     * el destino de un salto: sólo ahí pueden ocurrir los hooks (A0/B0/shell). */
+    if (unlikely(c->check_hooks)) {
+        c->check_hooks = false;
+        hooks(c);
+    }
+
     c->delay_slot = c->branch;
     c->branch = false;
 
-    hooks(c);
-
     c->cur_pc = c->pc;
 
-    /* Interrupciones externas -> CAUSE.IP2 */
-    if (psx_bus_irq_pending(c->bus)) CAUSE |= 1u << 10;
-    else CAUSE &= ~(1u << 10);
+    /* Interrupciones: sólo se reevalúan cuando algo cambió */
+    if (unlikely(c->bus->irq_dirty)) {
+        c->bus->irq_dirty = false;
+        if (psx_bus_irq_pending(c->bus)) CAUSE |= 1u << 10;
+        else CAUSE &= ~(1u << 10);
+        if ((SR & 1) && (SR & CAUSE & 0xFF00u)) {
+            exception(c, EXC_INT);
+            goto done;
+        }
+    }
 
-    if ((SR & 1) && (SR & CAUSE & 0xFF00u)) {
-        exception(c, EXC_INT);
-    } else if (c->pc & 3) {
+    if (unlikely(c->pc & 3)) {
         c->cop0[COP0_BADVADDR] = c->pc;
         exception(c, EXC_ADEL);
     } else {
-        uint32_t ins = psx_bus_read32(c->bus, c->pc);
+        uint32_t ins = fetch(c, c->pc);
         c->pc = c->next_pc;
         c->next_pc = c->pc + 4;
         execute(c, ins);
         c->instr_count++;
     }
 
+    /* Si esta instrucción era el delay slot, el próximo PC es el destino del salto */
+    if (c->delay_slot) c->check_hooks = true;
+
+done:
     if (c->dl_reg) c->r[c->dl_reg] = c->dl_val;
     c->r[0] = 0;
+}
+
+uint32_t psx_cpu_step(psx_cpu_t *c)
+{
+    step_inner(c);
     return 2;
 }
 
 void psx_cpu_run(psx_cpu_t *c, uint32_t cycles)
 {
-    uint32_t done = 0, pending = 0;
-    while (done < cycles) {
-        uint32_t n = psx_cpu_step(c);
-        done += n;
-        pending += n;
-        if (pending >= 128) {
-            psx_bus_tick(c->bus, pending);
-            pending = 0;
-        }
+    while (cycles) {
+        uint32_t n = cycles < 128 ? cycles : 128;
+        for (uint32_t i = 0; i < n; i += 2)
+            step_inner(c);
+        psx_bus_tick(c->bus, n);
+        cycles -= n;
     }
-    if (pending) psx_bus_tick(c->bus, pending);
 }

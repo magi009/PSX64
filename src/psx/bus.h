@@ -32,6 +32,7 @@ typedef struct psx_bus {
     uint8_t scratch[PSX_SCRATCH_SIZE] __attribute__((aligned(8)));
 
     uint32_t i_stat, i_mask;
+    bool irq_dirty;    /* el estado de IRQ cambió: el CPU debe reevaluar */
     uint32_t memctl[9];
     uint32_t ram_size;
     uint32_t cache_ctl;

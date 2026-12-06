@@ -39,6 +39,7 @@ typedef struct psx_cpu {
 
     bool branch;        /* la instrucción actual es un salto */
     bool delay_slot;    /* la instrucción actual está en un delay slot */
+    bool check_hooks;   /* PC acaba de cambiar por un salto: revisar hooks */
 
     uint32_t cop0[32];
 

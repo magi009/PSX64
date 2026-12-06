@@ -41,6 +41,10 @@ static void tty_putc(char ch, void *user)
     debugf("%c", ch);                    /* también al log USB del SC64 */
     if (ch == '\r') return;
     if (ch == '\n') { tty_newline(); return; }
+    if (ch == '\t') {                    /* tabulación: hasta la próxima columna múltiplo de 4 */
+        do { tty_putc(' ', user); } while (tty_col & 3);
+        return;
+    }
     if (ch < 32 || ch > 126) ch = '?';
     if (tty_col >= TTY_COLS) tty_newline();
     tty_lines[tty_row][tty_col++] = ch;
@@ -146,6 +150,8 @@ int main(void)
     tty_clear();
     bool paused = false;
     uint32_t speed_pct = 0;
+    uint32_t last_draw = 0;
+    uint64_t emu_us = 0, real_us = 0;   /* para promediar la velocidad */
 
     for (;;) {
         joypad_poll();
@@ -160,13 +166,17 @@ int main(void)
         if (!paused) {
             uint32_t t0 = get_ticks_us();
             psx_cpu_run(&cpu, CYCLES_PER_SLICE);
-            uint32_t dt = get_ticks_us() - t0;
-            if (dt) {
-                /* tiempo real que tomarían esos ciclos en una PS1 */
-                uint64_t real_us = (uint64_t)CYCLES_PER_SLICE * 1000000u / PSX_CPU_HZ;
-                speed_pct = (uint32_t)(real_us * 100u / dt);
-            }
+            real_us += get_ticks_us() - t0;
+            emu_us  += (uint64_t)CYCLES_PER_SLICE * 1000000u / PSX_CPU_HZ;
         }
-        draw(paused, speed_pct);
+
+        /* Redibujar ~4 veces por segundo: el texto en pantalla es lento */
+        uint32_t now = get_ticks_ms();
+        if (paused || now - last_draw >= 250) {
+            if (real_us) speed_pct = (uint32_t)(emu_us * 100u / real_us);
+            emu_us = real_us = 0;
+            last_draw = now;
+            draw(paused, speed_pct);
+        }
     }
 }
