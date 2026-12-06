@@ -1,14 +1,13 @@
 /*
  * PSX64 - Emulador de PlayStation para Nintendo 64 / Analogue 3D
- * Etapa 1: CPU R3000A + mapa de memoria + carga de BIOS/EXE desde la SD
- * del SummerCart64. La salida es texto (TTY de la BIOS y estado del CPU).
  *
  * Archivos en la microSD:
  *   sd:/psx/bios.bin    BIOS de PS1 (512 KB, volcada de tu consola)
  *   sd:/psx/test.exe    (opcional) PS-X EXE que se carga al llegar al shell
  *
  * Controles: START = reiniciar, Z = pausar/continuar,
- *            R = cambiar entre recompilador e intérprete
+ *            R = cambiar entre recompilador e intérprete,
+ *            L = información en pantalla (estado / estado + texto / nada)
  */
 #include <libdragon.h>
 #include <stdio.h>
@@ -17,15 +16,18 @@
 
 #include "psx/cpu.h"
 #include "psx/bus.h"
-#include "psx/gpu_stub.h"
+#include "psx/gpu.h"
 #include "psx/dynarec.h"
 
 #define PSX_CPU_HZ       33868800u
-#define CYCLES_PER_SLICE 200000u      /* ciclos PSX entre redibujos */
+#define CYCLES_PER_SLICE 100000u
+#define SCREEN_W 320
+#define SCREEN_H 240
+#define MIN_FRAME_MS 40          /* hasta 25 imágenes por segundo */
 
-/* ---------- Buffer de pantalla para el TTY ---------- */
+/* ---------- Texto de la BIOS (TTY) ---------- */
 #define TTY_COLS  38
-#define TTY_LINES 20
+#define TTY_LINES 12
 
 static char tty_lines[TTY_LINES][TTY_COLS + 1];
 static int  tty_row, tty_col;
@@ -39,11 +41,10 @@ static void tty_newline(void)
 
 static void tty_putc(char ch, void *user)
 {
-    (void)user;
-    debugf("%c", ch);                    /* también al log USB del SC64 */
+    debugf("%c", ch);
     if (ch == '\r') return;
     if (ch == '\n') { tty_newline(); return; }
-    if (ch == '\t') {                    /* tabulación: hasta la próxima columna múltiplo de 4 */
+    if (ch == '\t') {
         do { tty_putc(' ', user); } while (tty_col & 3);
         return;
     }
@@ -63,10 +64,14 @@ static void tty_clear(void)
 
 static void fatal(const char *msg)
 {
-    console_clear();
-    printf("PSX64 - ERROR\n\n%s\n", msg);
-    console_render();
-    for (;;) {}
+    for (;;) {
+        surface_t *fb = display_get();
+        graphics_fill_screen(fb, graphics_make_color(80, 0, 0, 255));
+        graphics_set_color(0xFFFFFFFF, 0);
+        graphics_draw_text(fb, 16, 16, "PSX64 - ERROR");
+        graphics_draw_text(fb, 16, 40, msg);
+        display_show(fb);
+    }
 }
 
 static uint8_t *load_file(const char *path, uint32_t *out_size)
@@ -85,66 +90,104 @@ static uint8_t *load_file(const char *path, uint32_t *out_size)
 }
 
 static const char *bios_paths[] = {
-    "sd:/psx/bios.bin",
-    "sd:/psx/scph1001.bin",
-    "sd:/psx/scph5501.bin",
-    "sd:/psx/scph7001.bin",
-    "sd:/psx/scph5502.bin",
-    "sd:/psx/scph1002.bin",
+    "sd:/psx/bios.bin", "sd:/psx/scph1001.bin", "sd:/psx/scph5501.bin",
+    "sd:/psx/scph7001.bin", "sd:/psx/scph5502.bin", "sd:/psx/scph1002.bin",
 };
 
 static psx_bus_t bus;
 static psx_cpu_t cpu;
-static dr_t *dr;          /* recompilador (NULL si no hay memoria) */
+static dr_t *dr;
 static bool use_dr = true;
+static int overlay = 1;      /* 0 = nada, 1 = estado, 2 = estado + texto */
 
-static void draw(bool paused, uint32_t speed_pct)
+/* ---------- Pantalla de la PS1 -> framebuffer de la N64 ---------- */
+
+static uint16_t xmap[SCREEN_W];
+static int xmap_w = -1;
+
+static inline uint16_t bgr555_to_n64(uint16_t c)
 {
-    console_clear();
-    printf("PSX64 %s %s\n", (dr && use_dr) ? "RECOMPILADOR" : "INTERPRETE", paused ? "[PAUSA]" : "");
-    printf("PC %08X  instr %lluK\n", (unsigned)cpu.pc,
-           (unsigned long long)(cpu.instr_count / 1000));
-    printf("vel %lu%%  GP0 %lu  GTE %lu\n",
-           (unsigned long)speed_pct, (unsigned long)gpu_stub_gp0_count(),
-           (unsigned long)cpu.gte_warned);
-    if (dr && use_dr)
-        printf("bloques %lu  enlaces %lu  cod %luK  R=cambiar\n",
-               (unsigned long)dr->stat_compiled, (unsigned long)dr->stat_links,
-               (unsigned long)(dr->code_used / 1024));
-    else
-        printf("R=cambiar\n");
-    printf("--------------------------------------\n");
-    for (int i = 1; i <= TTY_LINES; i++)
-        printf("%s\n", tty_lines[(tty_row + i) % TTY_LINES]);
-    console_render();
+    return (uint16_t)(((c & 0x1F) << 11) | ((c & 0x3E0) << 1) | ((c >> 9) & 0x3E) | 1);
+}
+
+static void blit_psx(surface_t *fb)
+{
+    gpu_display_t d;
+    gpu_get_display(&d);
+    uint16_t *dst = (uint16_t *)fb->buffer;
+    int stride = fb->stride / 2;
+
+    if (!d.enabled) {
+        memset(fb->buffer, 0, fb->stride * fb->height);
+        return;
+    }
+    if (xmap_w != d.w) {
+        for (int x = 0; x < SCREEN_W; x++) xmap[x] = (uint16_t)(x * d.w / SCREEN_W);
+        xmap_w = d.w;
+    }
+    const uint16_t *vram = gpu_vram();
+    for (int y = 0; y < SCREEN_H; y++) {
+        int sy = (d.y + y * d.h / SCREEN_H) & (VRAM_H - 1);
+        const uint16_t *row = vram + sy * VRAM_W;
+        if (d.rgb24) {
+            /* 24 bits: 3 bytes por píxel a partir de d.x */
+            for (int x = 0; x < SCREEN_W; x++) {
+                int bx = d.x * 2 + xmap[x] * 3;
+                uint8_t px[3];
+                for (int k = 0; k < 3; k++) {
+                    int byte = bx + k;
+                    px[k] = (uint8_t)(row[(byte >> 1) & (VRAM_W - 1)] >> ((byte & 1) * 8));
+                }
+                dst[y * stride + x] = (uint16_t)(((px[0] >> 3) << 11) | ((px[1] >> 3) << 6) | ((px[2] >> 3) << 1) | 1);
+            }
+        } else {
+            uint32_t *out = (uint32_t *)(dst + y * stride);
+            for (int x = 0; x < SCREEN_W; x += 2) {
+                uint16_t a = row[(d.x + xmap[x]) & (VRAM_W - 1)];
+                uint16_t b = row[(d.x + xmap[x + 1]) & (VRAM_W - 1)];
+                out[x / 2] = ((uint32_t)bgr555_to_n64(a) << 16) | bgr555_to_n64(b);
+            }
+        }
+    }
+}
+
+static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
+{
+    if (overlay == 0) return;
+    char line[80];
+    graphics_set_color(0xFFFFFFFF, 0);
+    graphics_draw_box(fb, 0, 0, SCREEN_W, 10, graphics_make_color(0, 0, 0, 255));
+    snprintf(line, sizeof(line), "%s %lu%% GP0 %lu%s",
+             (dr && use_dr) ? "RECOMP" : "INTERP", (unsigned long)speed_pct,
+             (unsigned long)gpu_gp0_count(), paused ? " PAUSA" : "");
+    graphics_draw_text(fb, 2, 1, line);
+    if (overlay == 2) {
+        graphics_draw_box(fb, 0, SCREEN_H - 8 * TTY_LINES - 2, SCREEN_W, 8 * TTY_LINES + 2,
+                          graphics_make_color(0, 0, 0, 255));
+        for (int i = 1; i <= TTY_LINES; i++)
+            graphics_draw_text(fb, 2, SCREEN_H - 8 * TTY_LINES + (i - 1) * 8,
+                               tty_lines[(tty_row + i) % TTY_LINES]);
+    }
 }
 
 int main(void)
 {
     debug_init_isviewer();
     debug_init_usblog();
-
-    console_init();
-    console_set_render_mode(RENDER_MANUAL);
+    display_init(RESOLUTION_320x240, DEPTH_16_BPP, 3, GAMMA_NONE, FILTERS_RESAMPLE);
     joypad_init();
 
-    printf("PSX64 - iniciando...\n");
-    console_render();
-
     if (!debug_init_sdfs("sd:/", -1))
-        fatal("No se pudo montar la microSD.\nUsa un SummerCart64 con la SD\nen FAT32 o exFAT.");
-
+        fatal("No se pudo montar la microSD");
     if (!psx_bus_init(&bus))
-        fatal("Sin memoria. Hace falta el\nExpansion Pak (8 MB).");
+        fatal("Sin memoria (Expansion Pak)");
 
     uint32_t bios_size = 0;
     uint8_t *bios = NULL;
     for (size_t i = 0; i < sizeof(bios_paths) / sizeof(bios_paths[0]) && !bios; i++)
         bios = load_file(bios_paths[i], &bios_size);
-    if (!bios)
-        fatal("No encontre la BIOS.\nCopia tu BIOS a sd:/psx/bios.bin");
-    if (!psx_bus_load_bios(&bus, bios, bios_size))
-        fatal("La BIOS debe medir 512 KB\n(524288 bytes).");
+    if (!bios) fatal("Copia tu BIOS a sd:/psx/bios.bin");
+    if (!psx_bus_load_bios(&bus, bios, bios_size)) fatal("La BIOS debe medir 512 KB");
     free(bios);
 
     psx_cpu_init(&cpu, &bus);
@@ -155,16 +198,14 @@ int main(void)
 
     uint32_t exe_size = 0;
     uint8_t *exe = load_file("sd:/psx/test.exe", &exe_size);
-    if (exe) {
-        cpu.sideload_exe = exe;
-        cpu.sideload_size = exe_size;
-    }
+    if (exe) { cpu.sideload_exe = exe; cpu.sideload_size = exe_size; }
 
     tty_clear();
     bool paused = false;
     uint32_t speed_pct = 0;
-    uint32_t last_draw = 0;
-    uint64_t emu_us = 0, real_us = 0;   /* para promediar la velocidad */
+    uint64_t emu_us = 0;
+    uint32_t last_frame = 0;
+    uint64_t last_present = 0, last_speed = 0;
 
     for (;;) {
         joypad_poll();
@@ -173,12 +214,12 @@ int main(void)
             psx_bus_reset(&bus);
             psx_cpu_reset(&cpu);
             if (dr) dr_flush(dr);
-            cpu.sideload_done = false;
             tty_clear();
         }
+        if (btn.z) paused = !paused;
+        if (btn.l) overlay = (overlay + 1) % 3;
         if (btn.r && dr) {
             if (!use_dr) {
-                /* terminar un salto o carga pendiente antes de cambiar */
                 for (int i = 0; i < 4 && (cpu.branch || cpu.delay_slot || cpu.ld_reg); i++)
                     psx_cpu_step(&cpu);
                 if (cpu.ld_reg) { cpu.r[cpu.ld_reg] = cpu.ld_val; cpu.ld_reg = 0; }
@@ -186,23 +227,32 @@ int main(void)
             }
             use_dr = !use_dr;
         }
-        if (btn.z) paused = !paused;
 
         if (!paused) {
-            uint32_t t0 = get_ticks_us();
             if (dr && use_dr) dr_run(dr, CYCLES_PER_SLICE);
             else psx_cpu_run(&cpu, CYCLES_PER_SLICE);
-            real_us += get_ticks_us() - t0;
-            emu_us  += (uint64_t)CYCLES_PER_SLICE * 1000000u / PSX_CPU_HZ;
+            emu_us += (uint64_t)CYCLES_PER_SLICE * 1000000u / PSX_CPU_HZ;
         }
 
-        /* Redibujar ~4 veces por segundo: el texto en pantalla es lento */
-        uint32_t now = get_ticks_ms();
-        if (paused || now - last_draw >= 250) {
-            if (real_us) speed_pct = (uint32_t)(emu_us * 100u / real_us);
-            emu_us = real_us = 0;
-            last_draw = now;
-            draw(paused, speed_pct);
+        uint64_t now = get_ticks_ms();
+        /* velocidad real: tiempo PS1 emulado / tiempo real (incluye dibujar) */
+        if (now - last_speed >= 500) {
+            speed_pct = (uint32_t)(emu_us / 10u / (now - last_speed));
+            emu_us = 0;
+            last_speed = now;
+        }
+
+        /* Mostrar una imagen nueva cuando la PS1 termina un cuadro */
+        uint32_t frame = gpu_frame_count();
+        if ((frame != last_frame || paused) && now - last_present >= MIN_FRAME_MS) {
+            surface_t *fb = display_try_get();
+            if (fb) {
+                blit_psx(fb);
+                draw_overlay(fb, speed_pct, paused);
+                display_show(fb);
+                last_frame = frame;
+                last_present = now;
+            }
         }
     }
 }

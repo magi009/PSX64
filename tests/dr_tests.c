@@ -21,7 +21,7 @@
 #include "../src/psx/cpu.h"
 #include "../src/psx/bus.h"
 #include "../src/psx/dynarec.h"
-#include "../src/psx/gpu_stub.h"
+#include "../src/psx/gpu.h"
 
 /* ------------------------------------------------------------------ */
 /* Espacio de direcciones simulado (direcciones KSEG0 de 32 bits)      */
@@ -430,7 +430,7 @@ static int bios_test(const char *bios_path, const char *exe_path, uint32_t mcycl
     uint8_t *bios = read_file(bios_path, &bsize);
     uint8_t *exe = exe_path ? read_file(exe_path, &esize) : NULL;
     if (!bios) { printf("no se pudo leer la BIOS\n"); return 1; }
-    uint32_t gp0[2];
+    uint32_t gp0[2], vsum[2];
     for (int engine = 0; engine < 2; engine++) {
         if (dr) { dr_free(dr); free(dr); dr = NULL; }
         psx_bus_load_bios(&bus, bios, bsize);
@@ -444,7 +444,10 @@ static int bios_test(const char *bios_path, const char *exe_path, uint32_t mcycl
         for (uint32_t i = 0; i < mcycles; i++) {
             if (engine) dr_run(dr, 1000000); else psx_cpu_run(&cpu, 1000000);
         }
-        gp0[engine] = gpu_stub_gp0_count();
+        gp0[engine] = gpu_gp0_count();
+        vsum[engine] = 2166136261u;
+        for (int i = 0; i < VRAM_W * VRAM_H; i++) vsum[engine] = (vsum[engine] ^ gpu_vram()[i]) * 16777619u;
+        memset(gpu_vram(), 0, VRAM_W * VRAM_H * 2);
         if (engine)
             printf("dynarec: %u bloques compilados, %u invalidados, %u vaciados, %u interpretados,"
                    " %u bucles de espera, %llu entradas desde C, codigo %u KB,"
@@ -456,7 +459,8 @@ static int bios_test(const char *bios_path, const char *exe_path, uint32_t mcycl
     tty_buf[0][tty_len[0]] = tty_buf[1][tty_len[1]] = 0;
     printf("--- TTY intérprete ---\n%s\n--- TTY dynarec ---\n%s\n", tty_buf[0], tty_buf[1]);
     printf("GP0: intérprete %u, dynarec %u\n", gp0[0], gp0[1]);
-    int bad = strcmp(tty_buf[0], tty_buf[1]) != 0;
+    printf("VRAM: intérprete %08X, dynarec %08X\n", vsum[0], vsum[1]);
+    int bad = strcmp(tty_buf[0], tty_buf[1]) != 0 || vsum[0] != vsum[1];
     printf("BIOS: %s\n", bad ? "FALLA (salida distinta)" : "OK (misma salida)");
     free(bios); free(exe);
     return bad;

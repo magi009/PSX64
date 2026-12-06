@@ -1,15 +1,16 @@
 /*
  * host_main.c - Ejecuta el núcleo en el PC para depurar más rápido que en
  * la consola. Uso:
- *   ./psx_host <bios.bin> [programa.exe] [millones_de_instrucciones]
- * Imprime el TTY de la BIOS / del programa en la terminal.
+ *   ./psx_host <bios.bin> [programa.exe|-] [millones_de_instrucciones] [prefijo_imagen]
+ * Imprime el TTY de la BIOS / del programa en la terminal. Con prefijo,
+ * guarda <prefijo>_pantalla.ppm (zona visible) y <prefijo>_vram.ppm.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../src/psx/cpu.h"
 #include "../src/psx/bus.h"
-#include "../src/psx/gpu_stub.h"
+#include "../src/psx/gpu.h"
 
 static uint8_t *read_file(const char *path, uint32_t *size)
 {
@@ -23,6 +24,21 @@ static uint8_t *read_file(const char *path, uint32_t *size)
     fclose(f);
     *size = (uint32_t)n;
     return buf;
+}
+
+static void write_ppm(const char *path, int x0, int y0, int w, int h)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fprintf(f, "P6\n%d %d\n255\n", w, h);
+    uint16_t *v = gpu_vram();
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint16_t c = v[((y0 + y) & 511) * VRAM_W + ((x0 + x) & 1023)];
+            uint8_t rgb[3] = { (uint8_t)((c & 31) << 3), (uint8_t)(((c >> 5) & 31) << 3), (uint8_t)(((c >> 10) & 31) << 3) };
+            fwrite(rgb, 1, 3, f);
+        }
+    fclose(f);
 }
 
 static void tty(char ch, void *u) { (void)u; putchar(ch); fflush(stdout); }
@@ -61,8 +77,19 @@ int main(int argc, char **argv)
     while (cpu.instr_count < limit)
         psx_cpu_run(&cpu, 100000);
 
+    if (argc >= 5) {
+        char path[512];
+        gpu_display_t d;
+        gpu_get_display(&d);
+        snprintf(path, sizeof(path), "%s_pantalla.ppm", argv[4]);
+        write_ppm(path, d.x, d.y, d.w, d.h);
+        snprintf(path, sizeof(path), "%s_vram.ppm", argv[4]);
+        write_ppm(path, 0, 0, VRAM_W, VRAM_H);
+        fprintf(stderr, "pantalla: %s x=%d y=%d %dx%d%s, primitivas %u\n", d.enabled ? "activa" : "apagada",
+                d.x, d.y, d.w, d.h, d.rgb24 ? " 24bit" : "", gpu_prims_count());
+    }
     fprintf(stderr, "\n--- %llu instrucciones, PC=%08X, GP0=%u, E/S sin manejar: %u lect / %u escr (última %08X), GTE: %u ---\n",
-            (unsigned long long)cpu.instr_count, cpu.pc, gpu_stub_gp0_count(),
+            (unsigned long long)cpu.instr_count, cpu.pc, gpu_gp0_count(),
             bus.unhandled_reads, bus.unhandled_writes, bus.last_unhandled_addr, cpu.gte_warned);
     free(exe);
     psx_bus_free(&bus);

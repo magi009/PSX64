@@ -3,22 +3,18 @@
 Proyecto homebrew en C con **libdragon**. Se carga desde el **SummerCart64**
 y corre sobre el CPU del N64 (o del Analogue 3D, que lo reproduce en FPGA).
 
-## Estado: etapa 1
+## Estado
 
 | Componente | Estado |
 |---|---|
-| CPU R3000A (todas las instrucciones, delay slots, excepciones, COP0) | ✅ |
-| Mapa de memoria (RAM 2 MB, BIOS, scratchpad, espejos KSEG0/KSEG1) | ✅ |
-| Interrupciones, timers, VBLANK | ✅ básico |
-| DMA (OTC, lista enlazada GPU, bloques) | ✅ básico |
+| CPU R3000A: intérprete exacto + recompilador dinámico a código N64 | ✅ (51% de velocidad en Analogue 3D con la BIOS) |
+| Mapa de memoria, interrupciones, timers, DMA | ✅ básico |
+| GPU por software (polígonos, texturas, transparencias, VRAM) | ✅ dibuja la intro de Sony |
 | Carga de BIOS y PS-X EXE desde la microSD | ✅ |
-| TTY de la BIOS en pantalla y por USB | ✅ |
-| GPU | ⏳ stub (acepta comandos, no dibuja) — etapa 3 |
-| GTE (COP2) | ⏳ stub — etapa 4 (microcódigo RSP) |
-| CD-ROM, SPU, controles | ⏳ etapas 5+ |
+| GTE (COP2) | ⏳ etapa 4 |
+| CD-ROM, controles, SPU | ⏳ siguientes etapas |
 
-Todavía **no corre juegos**: esta etapa sirve para validar el CPU con la
-BIOS y con programas de prueba que escriben texto.
+Todavía **no corre juegos**: falta el CD-ROM, los controles y el GTE.
 
 ## 1. Probar en el PC (recomendado primero)
 
@@ -29,6 +25,7 @@ make -f Makefile.host test               # 47 pruebas del CPU
 make -f Makefile.host                    # compila psx_host
 ./psx_host bios.bin                      # arranca la BIOS, muestra el TTY
 ./psx_host bios.bin prueba.exe 500       # corre un EXE (500 M instrucciones)
+./psx_host bios.bin - 300 captura         # guarda captura_pantalla.ppm y captura_vram.ppm
 ```
 
 ## 2. Compilar para el N64
@@ -59,8 +56,8 @@ La BIOS tiene derechos de autor: usa un volcado de **tu propia** consola.
 Abre `psx64.z64` desde el menú del SummerCart64.
 
 - **START**: reiniciar  **Z**: pausar/continuar
-- En pantalla: PC actual, instrucciones ejecutadas, velocidad respecto a una
-  PS1 real y las últimas líneas de TTY.
+- **R**: recompilador / intérprete  **L**: información en pantalla
+- Arriba: motor, velocidad real respecto a una PS1 y comandos de GPU.
 - Con el SC64 conectado por USB, `sc64deployer debug` muestra el mismo TTY
   en el PC (más cómodo para leer logs largos).
 

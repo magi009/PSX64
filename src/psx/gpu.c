@@ -1,0 +1,657 @@
+/*
+ * gpu.c - GPU de la PlayStation por software.
+ *
+ * Implementa los comandos GP0/GP1 que usan la BIOS y los juegos:
+ * polígonos (planos/Gouraud, con o sin textura de 4/8/15 bits, CLUT,
+ * ventana de textura, semitransparencia), rectángulos, líneas y polilíneas,
+ * relleno, copias y transferencias CPU<->VRAM, área de dibujo, desplazamiento
+ * y bit de máscara. No hay dithering ni temporización de dibujo.
+ *
+ * Referencia: psx-spx (nocash), sección GPU.
+ */
+#include "gpu.h"
+#include <stdlib.h>
+#include <string.h>
+
+static uint16_t *vram;
+
+enum { T_NONE, T_TO_VRAM, T_FROM_VRAM, T_POLYLINE };
+
+static struct {
+    /* FIFO de comandos */
+    uint32_t fifo[16];
+    int n, need;
+    uint32_t cmd;
+
+    /* transferencias */
+    int mode;
+    int tx, ty, tw, th, cx, cy;
+    uint32_t read_latch;
+
+    /* polilíneas */
+    bool pl_shaded, pl_semi, pl_expect_color;
+    int32_t pl_x, pl_y;
+    uint32_t pl_color, pl_next_color;
+
+    /* estado de dibujo (E1..E6) */
+    uint32_t texpage;            /* bits 0-11 de E1 */
+    uint8_t tw_mx, tw_my, tw_ox, tw_oy;
+    int16_t da_x1, da_y1, da_x2, da_y2;
+    int16_t off_x, off_y;
+    bool mask_set, mask_check;
+    bool tex_disable_allowed;
+
+    /* pantalla (GP1) */
+    bool display_off;
+    uint16_t disp_x, disp_y;
+    uint16_t h1, h2, v1, v2;
+    uint32_t dmode;              /* GP1(08) */
+    uint32_t dma_dir;
+    bool irq;
+    bool odd;
+
+    uint32_t gp0_count, prims, frames;
+} g;
+
+/* ---------------------------------------------------------------- */
+
+bool gpu_init(void)
+{
+    if (!vram) vram = malloc(VRAM_W * VRAM_H * 2);
+    if (!vram) return false;
+    memset(vram, 0, VRAM_W * VRAM_H * 2);
+    gpu_reset();
+    return true;
+}
+
+uint16_t *gpu_vram(void) { return vram; }
+
+static void reset_draw_state(void)
+{
+    g.texpage = 0;
+    g.tw_mx = g.tw_my = g.tw_ox = g.tw_oy = 0;
+    g.da_x1 = g.da_y1 = 0;
+    g.da_x2 = g.da_y2 = 0;
+    g.off_x = g.off_y = 0;
+    g.mask_set = g.mask_check = false;
+}
+
+void gpu_reset(void)
+{
+    g.n = g.need = 0;
+    g.mode = T_NONE;
+    g.read_latch = 0;
+    reset_draw_state();
+    g.display_off = true;
+    g.disp_x = g.disp_y = 0;
+    g.h1 = 0x200; g.h2 = 0x200 + 256 * 10;
+    g.v1 = 0x10; g.v2 = 0x10 + 240;
+    g.dmode = 0;
+    g.dma_dir = 0;
+    g.irq = false;
+    g.gp0_count = g.prims = 0;
+}
+
+uint32_t gpu_gp0_count(void) { return g.gp0_count; }
+uint32_t gpu_prims_count(void) { return g.prims; }
+uint32_t gpu_frame_count(void) { return g.frames; }
+
+void gpu_vblank(void)
+{
+    g.odd = !g.odd;
+    g.frames++;
+}
+
+/* ---------------------------------------------------------------- */
+/* Píxeles                                                          */
+
+static inline int sext11(uint32_t v) { return (int)((int32_t)(v << 21) >> 21); }
+
+static inline int clamp31(int v) { return v > 31 ? 31 : (v < 0 ? 0 : v); }
+
+static inline uint16_t blend(uint16_t b, uint16_t f, int mode)
+{
+    int br = b & 31, bg = (b >> 5) & 31, bb = (b >> 10) & 31;
+    int fr = f & 31, fg = (f >> 5) & 31, fb = (f >> 10) & 31;
+    int r, gg, bl;
+    switch (mode) {
+    case 0: r = (br + fr) >> 1; gg = (bg + fg) >> 1; bl = (bb + fb) >> 1; break;
+    case 1: r = clamp31(br + fr); gg = clamp31(bg + fg); bl = clamp31(bb + fb); break;
+    case 2: r = clamp31(br - fr); gg = clamp31(bg - fg); bl = clamp31(bb - fb); break;
+    default: r = clamp31(br + (fr >> 2)); gg = clamp31(bg + (fg >> 2)); bl = clamp31(bb + (fb >> 2)); break;
+    }
+    return (uint16_t)(r | (gg << 5) | (bl << 10));
+}
+
+static inline void put(int x, int y, uint16_t c, bool semi, int semi_mode)
+{
+    uint16_t *p = &vram[(y & 511) * VRAM_W + (x & 1023)];
+    if (g.mask_check && (*p & 0x8000)) return;
+    uint16_t m = c & 0x8000;
+    if (semi) c = blend(*p, c, semi_mode);
+    *p = (uint16_t)((c & 0x7FFF) | m | (g.mask_set ? 0x8000 : 0));
+}
+
+static inline uint16_t rgb24_to_15(uint32_t c)
+{
+    return (uint16_t)(((c >> 3) & 0x1F) | (((c >> 11) & 0x1F) << 5) | (((c >> 19) & 0x1F) << 10));
+}
+
+/* Lectura de textura con ventana y CLUT */
+typedef struct {
+    int tpx, tpy, depth;     /* página de textura */
+    int clx, cly;            /* CLUT */
+} texinfo_t;
+
+static inline uint16_t texel(const texinfo_t *t, int u, int v)
+{
+    u &= 0xFF; v &= 0xFF;
+    u = (u & ~(g.tw_mx * 8)) | ((g.tw_ox & g.tw_mx) * 8);
+    v = (v & ~(g.tw_my * 8)) | ((g.tw_oy & g.tw_my) * 8);
+    int row = ((t->tpy + v) & 511) * VRAM_W;
+    switch (t->depth) {
+    case 0: {
+        uint16_t w = vram[row + ((t->tpx + (u >> 2)) & 1023)];
+        int idx = (w >> ((u & 3) * 4)) & 0xF;
+        return vram[(t->cly & 511) * VRAM_W + ((t->clx + idx) & 1023)];
+    }
+    case 1: {
+        uint16_t w = vram[row + ((t->tpx + (u >> 1)) & 1023)];
+        int idx = (w >> ((u & 1) * 8)) & 0xFF;
+        return vram[(t->cly & 511) * VRAM_W + ((t->clx + idx) & 1023)];
+    }
+    default:
+        return vram[row + ((t->tpx + u) & 1023)];
+    }
+}
+
+static inline uint16_t modulate(uint16_t tx, int r, int gg, int b)
+{
+    int tr = clamp31(((tx & 31) * r) >> 7);
+    int tg = clamp31((((tx >> 5) & 31) * gg) >> 7);
+    int tb = clamp31((((tx >> 10) & 31) * b) >> 7);
+    return (uint16_t)(tr | (tg << 5) | (tb << 10) | (tx & 0x8000));
+}
+
+static void texinfo_from_page(texinfo_t *t, uint32_t page, uint32_t clut)
+{
+    t->tpx = (page & 0xF) * 64;
+    t->tpy = ((page >> 4) & 1) * 256;
+    t->depth = (page >> 7) & 3;
+    t->clx = (clut & 0x3F) * 16;
+    t->cly = (clut >> 6) & 0x1FF;
+}
+
+/* ---------------------------------------------------------------- */
+/* Triángulos                                                       */
+
+typedef struct { int x, y, r, g, b, u, v; } vtx_t;
+
+typedef struct {
+    bool shaded, textured, raw, semi;
+    int semi_mode;
+    texinfo_t tex;
+} prim_t;
+
+static inline int64_t edge(const vtx_t *a, const vtx_t *b, int px, int py)
+{
+    return (int64_t)(b->x - a->x) * (py - a->y) - (int64_t)(b->y - a->y) * (px - a->x);
+}
+
+static inline bool top_left(const vtx_t *a, const vtx_t *b)
+{
+    int dy = b->y - a->y, dx = b->x - a->x;
+    return dy < 0 || (dy == 0 && dx > 0);
+}
+
+/* gradiente 16.16 de un atributo */
+static void grad(int a0, int a1, int a2, const vtx_t *v0, const vtx_t *v1, const vtx_t *v2,
+                 int64_t area, int32_t *ddx, int32_t *ddy)
+{
+    int64_t nx = (int64_t)a0 * (v1->y - v2->y) + (int64_t)a1 * (v2->y - v0->y) + (int64_t)a2 * (v0->y - v1->y);
+    int64_t ny = (int64_t)a0 * (v2->x - v1->x) + (int64_t)a1 * (v0->x - v2->x) + (int64_t)a2 * (v1->x - v0->x);
+    *ddx = (int32_t)((nx * 65536) / area);
+    *ddy = (int32_t)((ny * 65536) / area);
+}
+
+static void draw_tri(const vtx_t *a, const vtx_t *b, const vtx_t *c, const prim_t *p)
+{
+    const vtx_t *v0 = a, *v1 = b, *v2 = c;
+    int64_t area = edge(v0, v1, v2->x, v2->y);
+    if (area == 0) return;
+    if (area < 0) { const vtx_t *t = v1; v1 = v2; v2 = t; area = -area; }
+
+    int minx = v0->x, maxx = v0->x, miny = v0->y, maxy = v0->y;
+    const vtx_t *vs[2] = { v1, v2 };
+    for (int i = 0; i < 2; i++) {
+        if (vs[i]->x < minx) minx = vs[i]->x;
+        if (vs[i]->x > maxx) maxx = vs[i]->x;
+        if (vs[i]->y < miny) miny = vs[i]->y;
+        if (vs[i]->y > maxy) maxy = vs[i]->y;
+    }
+    if (maxx - minx >= 1024 || maxy - miny >= 512) return;  /* límite del hardware */
+    if (minx < g.da_x1) minx = g.da_x1;
+    if (miny < g.da_y1) miny = g.da_y1;
+    if (maxx > g.da_x2) maxx = g.da_x2;
+    if (maxy > g.da_y2) maxy = g.da_y2;
+    if (minx > maxx || miny > maxy) return;
+
+    int b0 = top_left(v1, v2) ? 0 : -1;
+    int b1 = top_left(v2, v0) ? 0 : -1;
+    int b2 = top_left(v0, v1) ? 0 : -1;
+
+    /* gradientes de atributos */
+    int32_t drx = 0, dry = 0, dgx = 0, dgy = 0, dbx = 0, dby = 0, dux = 0, duy = 0, dvx = 0, dvy = 0;
+    if (p->shaded) {
+        grad(v0->r, v1->r, v2->r, v0, v1, v2, area, &drx, &dry);
+        grad(v0->g, v1->g, v2->g, v0, v1, v2, area, &dgx, &dgy);
+        grad(v0->b, v1->b, v2->b, v0, v1, v2, area, &dbx, &dby);
+    }
+    if (p->textured) {
+        grad(v0->u, v1->u, v2->u, v0, v1, v2, area, &dux, &duy);
+        grad(v0->v, v1->v, v2->v, v0, v1, v2, area, &dvx, &dvy);
+    }
+
+    /* funciones de arista: pasos por x e y */
+    int32_t e0dx = -(v2->y - v1->y), e0dy = v2->x - v1->x;
+    int32_t e1dx = -(v0->y - v2->y), e1dy = v0->x - v2->x;
+    int32_t e2dx = -(v1->y - v0->y), e2dy = v1->x - v0->x;
+    int32_t w0r = (int32_t)edge(v1, v2, minx, miny);
+    int32_t w1r = (int32_t)edge(v2, v0, minx, miny);
+    int32_t w2r = (int32_t)edge(v0, v1, minx, miny);
+
+    int dx0 = minx - v0->x, dy0 = miny - v0->y;
+    int32_t rr = (v0->r << 16) + drx * dx0 + dry * dy0 + 0x8000;
+    int32_t gr = (v0->g << 16) + dgx * dx0 + dgy * dy0 + 0x8000;
+    int32_t br = (v0->b << 16) + dbx * dx0 + dby * dy0 + 0x8000;
+    int32_t ur = (v0->u << 16) + dux * dx0 + duy * dy0 + 0x8000;
+    int32_t vr = (v0->v << 16) + dvx * dx0 + dvy * dy0 + 0x8000;
+
+    uint16_t flat = (uint16_t)((v0->r >> 3) | ((v0->g >> 3) << 5) | ((v0->b >> 3) << 10));
+
+    for (int y = miny; y <= maxy; y++) {
+        int32_t w0 = w0r, w1 = w1r, w2 = w2r;
+        int32_t rc = rr, gc = gr, bc = br, uc = ur, vc = vr;
+        for (int x = minx; x <= maxx; x++) {
+            if (((w0 + b0) | (w1 + b1) | (w2 + b2)) >= 0) {
+                int r = rc >> 16, gg = gc >> 16, bb = bc >> 16;
+                if (!p->shaded) { r = v0->r; gg = v0->g; bb = v0->b; }
+                if (p->textured) {
+                    uint16_t t = texel(&p->tex, uc >> 16, vc >> 16);
+                    if (t) {
+                        if (!p->raw) t = modulate(t, r, gg, bb);
+                        put(x, y, t, p->semi && (t & 0x8000), p->semi_mode);
+                    }
+                } else {
+                    uint16_t col = p->shaded ? (uint16_t)((r >> 3) | ((gg >> 3) << 5) | ((bb >> 3) << 10)) : flat;
+                    put(x, y, col, p->semi, p->semi_mode);
+                }
+            }
+            w0 += e0dx; w1 += e1dx; w2 += e2dx;
+            rc += drx; gc += dgx; bc += dbx; uc += dux; vc += dvx;
+        }
+        w0r += e0dy; w1r += e1dy; w2r += e2dy;
+        rr += dry; gr += dgy; br += dby; ur += duy; vr += dvy;
+    }
+}
+
+static void set_color(vtx_t *v, uint32_t c)
+{
+    v->r = c & 0xFF; v->g = (c >> 8) & 0xFF; v->b = (c >> 16) & 0xFF;
+}
+
+static void cmd_polygon(void)
+{
+    uint32_t op = g.cmd;
+    int nv = (op & 8) ? 4 : 3;
+    prim_t p;
+    p.shaded = op & 0x10;
+    p.textured = op & 4;
+    p.raw = op & 1;
+    p.semi = op & 2;
+    vtx_t v[4];
+    int k = 0;
+    uint32_t clut = 0, page = g.texpage;
+    for (int i = 0; i < nv; i++) {
+        if (i == 0 || !p.shaded) set_color(&v[i], g.fifo[0]);
+        else set_color(&v[i], g.fifo[++k]);
+        uint32_t xy = g.fifo[++k];
+        v[i].x = sext11(xy & 0xFFFF) + g.off_x;
+        v[i].y = sext11(xy >> 16) + g.off_y;
+        if (p.textured) {
+            uint32_t uv = g.fifo[++k];
+            v[i].u = uv & 0xFF;
+            v[i].v = (uv >> 8) & 0xFF;
+            if (i == 0) clut = uv >> 16;
+            if (i == 1) page = (uv >> 16) & 0x9FF;
+        } else {
+            v[i].u = v[i].v = 0;
+        }
+    }
+    if (p.textured) {
+        g.texpage = (g.texpage & ~0x9FFu) | page;   /* el polígono actualiza la página */
+        texinfo_from_page(&p.tex, page, clut);
+    }
+    p.semi_mode = (int)((p.textured ? page : g.texpage) >> 5) & 3;
+    if (!p.textured) p.raw = false;
+
+    draw_tri(&v[0], &v[1], &v[2], &p);
+    if (nv == 4) draw_tri(&v[1], &v[2], &v[3], &p);
+    g.prims++;
+}
+
+/* ---------------------------------------------------------------- */
+/* Rectángulos, líneas, relleno, copias                             */
+
+static void cmd_rect(void)
+{
+    uint32_t op = g.cmd;
+    int k = 1;
+    uint32_t xy = g.fifo[k++];
+    int x0 = sext11(xy & 0xFFFF) + g.off_x;
+    int y0 = sext11(xy >> 16) + g.off_y;
+    bool textured = op & 4, raw = op & 1, semi = op & 2;
+    int u0 = 0, v0 = 0;
+    texinfo_t t;
+    if (textured) {
+        uint32_t uv = g.fifo[k++];
+        u0 = uv & 0xFF; v0 = (uv >> 8) & 0xFF;
+        texinfo_from_page(&t, g.texpage, uv >> 16);
+    }
+    int w, h;
+    switch ((op >> 3) & 3) {
+    case 0: { uint32_t s = g.fifo[k++]; w = s & 0x3FF; h = (s >> 16) & 0x1FF; break; }
+    case 1: w = h = 1; break;
+    case 2: w = h = 8; break;
+    default: w = h = 16; break;
+    }
+    int r = g.fifo[0] & 0xFF, gg = (g.fifo[0] >> 8) & 0xFF, bb = (g.fifo[0] >> 16) & 0xFF;
+    uint16_t flat = (uint16_t)((r >> 3) | ((gg >> 3) << 5) | ((bb >> 3) << 10));
+    int semi_mode = (int)(g.texpage >> 5) & 3;
+
+    for (int y = 0; y < h; y++) {
+        int py = y0 + y;
+        if (py < g.da_y1 || py > g.da_y2) continue;
+        for (int x = 0; x < w; x++) {
+            int px = x0 + x;
+            if (px < g.da_x1 || px > g.da_x2) continue;
+            if (textured) {
+                uint16_t tx = texel(&t, u0 + x, v0 + y);
+                if (!tx) continue;
+                if (!raw) tx = modulate(tx, r, gg, bb);
+                put(px, py, tx, semi && (tx & 0x8000), semi_mode);
+            } else {
+                put(px, py, flat, semi, semi_mode);
+            }
+        }
+    }
+    g.prims++;
+}
+
+static void draw_line(int x0, int y0, uint32_t c0, int x1, int y1, uint32_t c1, bool shaded, bool semi)
+{
+    int dx = x1 - x0, dy = y1 - y0;
+    int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+    if (adx >= 1024 || ady >= 512) return;
+    int steps = adx > ady ? adx : ady;
+    int semi_mode = (int)(g.texpage >> 5) & 3;
+    int r0 = c0 & 0xFF, g0 = (c0 >> 8) & 0xFF, b0 = (c0 >> 16) & 0xFF;
+    int r1 = c1 & 0xFF, g1 = (c1 >> 8) & 0xFF, b1 = (c1 >> 16) & 0xFF;
+    if (!shaded) { r1 = r0; g1 = g0; b1 = b0; }
+    for (int i = 0; i <= steps; i++) {
+        int x = steps ? x0 + (dx * i + (dx >= 0 ? steps / 2 : -steps / 2)) / steps : x0;
+        int y = steps ? y0 + (dy * i + (dy >= 0 ? steps / 2 : -steps / 2)) / steps : y0;
+        if (x < g.da_x1 || x > g.da_x2 || y < g.da_y1 || y > g.da_y2) continue;
+        int r = steps ? r0 + (r1 - r0) * i / steps : r0;
+        int gg = steps ? g0 + (g1 - g0) * i / steps : g0;
+        int bb = steps ? b0 + (b1 - b0) * i / steps : b0;
+        put(x, y, (uint16_t)((r >> 3) | ((gg >> 3) << 5) | ((bb >> 3) << 10)), semi, semi_mode);
+    }
+    g.prims++;
+}
+
+static void cmd_line(void)
+{
+    bool shaded = g.cmd & 0x10, semi = g.cmd & 2;
+    uint32_t c0 = g.fifo[0] & 0xFFFFFF, c1 = c0;
+    uint32_t p0 = g.fifo[1], p1;
+    if (shaded) { c1 = g.fifo[2] & 0xFFFFFF; p1 = g.fifo[3]; }
+    else p1 = g.fifo[2];
+    draw_line(sext11(p0 & 0xFFFF) + g.off_x, sext11(p0 >> 16) + g.off_y, c0,
+              sext11(p1 & 0xFFFF) + g.off_x, sext11(p1 >> 16) + g.off_y, c1, shaded, semi);
+}
+
+static void cmd_fill(void)
+{
+    uint16_t c = rgb24_to_15(g.fifo[0]);
+    int x = g.fifo[1] & 0x3F0, y = (g.fifo[1] >> 16) & 0x1FF;
+    int w = ((g.fifo[2] & 0x3FF) + 0xF) & ~0xF, h = (g.fifo[2] >> 16) & 0x1FF;
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            vram[((y + j) & 511) * VRAM_W + ((x + i) & 1023)] = c;
+    g.prims++;
+}
+
+static void cmd_copy(void)
+{
+    int sx = g.fifo[1] & 0x3FF, sy = (g.fifo[1] >> 16) & 0x1FF;
+    int dx = g.fifo[2] & 0x3FF, dy = (g.fifo[2] >> 16) & 0x1FF;
+    int w = (int)(((g.fifo[3] & 0xFFFF) - 1) & 0x3FF) + 1;
+    int h = (int)((((g.fifo[3] >> 16) & 0xFFFF) - 1) & 0x1FF) + 1;
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++) {
+            uint16_t c = vram[((sy + j) & 511) * VRAM_W + ((sx + i) & 1023)];
+            uint16_t *d = &vram[((dy + j) & 511) * VRAM_W + ((dx + i) & 1023)];
+            if (g.mask_check && (*d & 0x8000)) continue;
+            *d = c | (g.mask_set ? 0x8000 : 0);
+        }
+}
+
+static void start_transfer(int mode)
+{
+    g.tx = g.fifo[1] & 0x3FF;
+    g.ty = (g.fifo[1] >> 16) & 0x1FF;
+    g.tw = (int)(((g.fifo[2] & 0xFFFF) - 1) & 0x3FF) + 1;
+    g.th = (int)((((g.fifo[2] >> 16) & 0xFFFF) - 1) & 0x1FF) + 1;
+    g.cx = g.cy = 0;
+    g.mode = mode;
+}
+
+static void transfer_pixel_in(uint16_t c)
+{
+    if (g.cy >= g.th) return;
+    uint16_t *d = &vram[((g.ty + g.cy) & 511) * VRAM_W + ((g.tx + g.cx) & 1023)];
+    if (!(g.mask_check && (*d & 0x8000))) *d = c | (g.mask_set ? 0x8000 : 0);
+    if (++g.cx >= g.tw) { g.cx = 0; g.cy++; }
+}
+
+static uint16_t transfer_pixel_out(void)
+{
+    if (g.cy >= g.th) return 0;
+    uint16_t c = vram[((g.ty + g.cy) & 511) * VRAM_W + ((g.tx + g.cx) & 1023)];
+    if (++g.cx >= g.tw) { g.cx = 0; g.cy++; }
+    return c;
+}
+
+/* ---------------------------------------------------------------- */
+/* GP0                                                              */
+
+static int cmd_len(uint32_t op)
+{
+    if (op >= 0x20 && op <= 0x3F) {
+        int nv = (op & 8) ? 4 : 3;
+        return 1 + nv * (1 + ((op & 4) ? 1 : 0)) + ((op & 0x10) ? nv - 1 : 0);
+    }
+    if (op >= 0x40 && op <= 0x5F) return (op & 8) ? ((op & 0x10) ? 4 : 3) : ((op & 0x10) ? 4 : 3);
+    if (op >= 0x60 && op <= 0x7F) return 2 + ((op & 4) ? 1 : 0) + (((op >> 3) & 3) == 0 ? 1 : 0);
+    if (op >= 0x80 && op <= 0x9F) return 4;
+    if (op >= 0xA0 && op <= 0xDF) return 3;
+    if (op == 0x02) return 3;
+    return 1;
+}
+
+static void execute(void)
+{
+    uint32_t op = g.cmd, v = g.fifo[0];
+    if (op >= 0x20 && op <= 0x3F) { cmd_polygon(); return; }
+    if (op >= 0x40 && op <= 0x5F) {
+        cmd_line();
+        if (op & 8) {  /* polilínea: seguir hasta el terminador */
+            g.mode = T_POLYLINE;
+            g.pl_shaded = op & 0x10;
+            g.pl_semi = op & 2;
+            uint32_t last = g.pl_shaded ? g.fifo[3] : g.fifo[2];
+            g.pl_x = (int32_t)last;
+            g.pl_color = g.pl_shaded ? (g.fifo[2] & 0xFFFFFF) : (g.fifo[0] & 0xFFFFFF);
+            g.pl_expect_color = g.pl_shaded;
+        }
+        return;
+    }
+    if (op >= 0x60 && op <= 0x7F) { cmd_rect(); return; }
+    if (op >= 0x80 && op <= 0x9F) { cmd_copy(); return; }
+    if (op >= 0xA0 && op <= 0xBF) { start_transfer(T_TO_VRAM); return; }
+    if (op >= 0xC0 && op <= 0xDF) { start_transfer(T_FROM_VRAM); return; }
+    switch (op) {
+    case 0x02: cmd_fill(); break;
+    case 0x1F: g.irq = true; break;
+    case 0xE1: g.texpage = (g.texpage & ~0x3FFFu) | (v & 0x3FFF); break;
+    case 0xE2: g.tw_mx = v & 0x1F; g.tw_my = (v >> 5) & 0x1F;
+               g.tw_ox = (v >> 10) & 0x1F; g.tw_oy = (v >> 15) & 0x1F; break;
+    case 0xE3: g.da_x1 = v & 0x3FF; g.da_y1 = (v >> 10) & 0x1FF; break;
+    case 0xE4: g.da_x2 = v & 0x3FF; g.da_y2 = (v >> 10) & 0x1FF; break;
+    case 0xE5: g.off_x = (int16_t)sext11(v & 0x7FF); g.off_y = (int16_t)sext11((v >> 11) & 0x7FF); break;
+    case 0xE6: g.mask_set = v & 1; g.mask_check = v & 2; break;
+    default: break;
+    }
+}
+
+void gpu_gp0(uint32_t v)
+{
+    g.gp0_count++;
+
+    if (g.mode == T_TO_VRAM) {
+        transfer_pixel_in((uint16_t)v);
+        transfer_pixel_in((uint16_t)(v >> 16));
+        if (g.cy >= g.th) g.mode = T_NONE;
+        return;
+    }
+    if (g.mode == T_POLYLINE) {
+        if ((v & 0xF000F000u) == 0x50005000u) { g.mode = T_NONE; return; }
+        if (g.pl_expect_color) {
+            g.pl_next_color = v & 0xFFFFFF;
+            g.pl_expect_color = false;
+            return;
+        }
+        uint32_t c1 = g.pl_shaded ? g.pl_next_color : g.pl_color;
+        uint32_t p0 = (uint32_t)g.pl_x;
+        draw_line(sext11(p0 & 0xFFFF) + g.off_x, sext11(p0 >> 16) + g.off_y, g.pl_color,
+                  sext11(v & 0xFFFF) + g.off_x, sext11(v >> 16) + g.off_y, c1, g.pl_shaded, g.pl_semi);
+        g.pl_x = (int32_t)v;
+        g.pl_color = c1;
+        g.pl_expect_color = g.pl_shaded;
+        return;
+    }
+
+    if (g.n == 0) {
+        g.cmd = v >> 24;
+        g.need = cmd_len(g.cmd);
+    }
+    g.fifo[g.n++] = v;
+    if (g.n >= g.need) {
+        execute();
+        g.n = 0;
+    }
+}
+
+uint32_t gpu_read(void)
+{
+    if (g.mode == T_FROM_VRAM) {
+        uint32_t lo = transfer_pixel_out();
+        uint32_t hi = transfer_pixel_out();
+        if (g.cy >= g.th) g.mode = T_NONE;
+        return lo | (hi << 16);
+    }
+    return g.read_latch;
+}
+
+/* ---------------------------------------------------------------- */
+/* GP1 y GPUSTAT                                                    */
+
+void gpu_gp1(uint32_t v)
+{
+    uint32_t cmd = (v >> 24) & 0x3F;
+    switch (cmd) {
+    case 0x00:
+        g.n = 0; g.mode = T_NONE;
+        reset_draw_state();
+        g.display_off = true; g.dma_dir = 0; g.irq = false;
+        g.disp_x = g.disp_y = 0;
+        g.h1 = 0x200; g.h2 = 0x200 + 256 * 10; g.v1 = 0x10; g.v2 = 0x10 + 240;
+        g.dmode = 0;
+        break;
+    case 0x01: g.n = 0; g.mode = T_NONE; break;
+    case 0x02: g.irq = false; break;
+    case 0x03: g.display_off = v & 1; break;
+    case 0x04: g.dma_dir = v & 3; break;
+    case 0x05: g.disp_x = v & 0x3FE; g.disp_y = (v >> 10) & 0x1FF; break;
+    case 0x06: g.h1 = v & 0xFFF; g.h2 = (v >> 12) & 0xFFF; break;
+    case 0x07: g.v1 = v & 0x3FF; g.v2 = (v >> 10) & 0x3FF; break;
+    case 0x08: g.dmode = v & 0xFF; break;
+    case 0x09: g.tex_disable_allowed = v & 1; break;
+    default:
+        if (cmd >= 0x10) {
+            switch (v & 7) {
+            case 2: g.read_latch = g.tw_mx | (g.tw_my << 5) | (g.tw_ox << 10) | (g.tw_oy << 15); break;
+            case 3: g.read_latch = (uint32_t)g.da_x1 | ((uint32_t)g.da_y1 << 10); break;
+            case 4: g.read_latch = (uint32_t)g.da_x2 | ((uint32_t)g.da_y2 << 10); break;
+            case 5: g.read_latch = ((uint32_t)g.off_x & 0x7FF) | (((uint32_t)g.off_y & 0x7FF) << 11); break;
+            case 7: g.read_latch = 2; break;
+            default: break;
+            }
+        }
+        break;
+    }
+}
+
+uint32_t gpu_stat(void)
+{
+    uint32_t s = g.texpage & 0x7FF;
+    if (g.mask_set) s |= 1u << 11;
+    if (g.mask_check) s |= 1u << 12;
+    s |= 1u << 13;
+    if (g.texpage & 0x800) s |= 1u << 15;
+    s |= ((g.dmode >> 6) & 1) << 16;
+    s |= (g.dmode & 3) << 17;
+    s |= ((g.dmode >> 2) & 1) << 19;
+    s |= ((g.dmode >> 3) & 1) << 20;
+    s |= ((g.dmode >> 4) & 1) << 21;
+    s |= ((g.dmode >> 5) & 1) << 22;
+    if (g.display_off) s |= 1u << 23;
+    if (g.irq) s |= 1u << 24;
+    s |= 1u << 26;                                   /* listo para comandos */
+    if (g.mode == T_FROM_VRAM) s |= 1u << 27;        /* listo para enviar VRAM */
+    s |= 1u << 28;                                   /* listo para DMA */
+    switch (g.dma_dir) {
+    case 1: s |= 1u << 25; break;
+    case 2: s |= 1u << 25; break;
+    case 3: if (g.mode == T_FROM_VRAM) s |= 1u << 25; break;
+    default: break;
+    }
+    s |= g.dma_dir << 29;
+    if (g.odd) s |= 1u << 31;
+    return s;
+}
+
+void gpu_get_display(gpu_display_t *d)
+{
+    static const uint16_t widths[4] = { 256, 320, 512, 640 };
+    d->enabled = !g.display_off;
+    d->x = g.disp_x;
+    d->y = g.disp_y;
+    d->w = (g.dmode & 0x40) ? 368 : widths[g.dmode & 3];
+    int lines = (int)g.v2 - (int)g.v1;
+    if (lines <= 0 || lines > 256) lines = 240;
+    if ((g.dmode & 0x24) == 0x24) lines *= 2;        /* 480 entrelazado */
+    d->h = (uint16_t)lines;
+    d->rgb24 = g.dmode & 0x10;
+}

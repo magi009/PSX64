@@ -43,7 +43,6 @@ typedef struct psx_bus {
     psx_timer_t timer[3];
     uint32_t timer_frac;
 
-    uint32_t gpustat;
     uint32_t vblank_cycles;
 
     uint16_t spu_regs[0x200];  /* 0x1F801C00-0x1F801FFF */

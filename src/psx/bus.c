@@ -7,7 +7,7 @@
  */
 #include "bus.h"
 #include "endian.h"
-#include "gpu_stub.h"
+#include "gpu.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +22,7 @@ bool psx_bus_init(psx_bus_t *b)
     memset(b, 0, sizeof(*b));
     b->ram  = malloc(PSX_RAM_SIZE);
     b->bios = malloc(PSX_BIOS_SIZE);
-    if (!b->ram || !b->bios) {
+    if (!b->ram || !b->bios || !gpu_init()) {
         psx_bus_free(b);
         return false;
     }
@@ -51,11 +51,10 @@ void psx_bus_reset(psx_bus_t *b)
     b->dicr = 0;
     memset(b->timer, 0, sizeof(b->timer));
     b->timer_frac = 0;
-    b->gpustat = 0x14802000;
     b->vblank_cycles = 0;
     memset(b->spu_regs, 0, sizeof(b->spu_regs));
     b->unhandled_reads = b->unhandled_writes = 0;
-    gpu_stub_reset();
+    gpu_reset();
 }
 
 bool psx_bus_load_bios(psx_bus_t *b, const uint8_t *data, uint32_t size)
@@ -125,7 +124,7 @@ static void dma_run(psx_bus_t *b, int ch)
             uint32_t n = hdr >> 24;
             for (uint32_t i = 0; i < n; i++) {
                 addr = (addr + 4) & 0x1FFFFC;
-                gpu_stub_gp0(mem_r32(b->ram, addr));
+                gpu_gp0(mem_r32(b->ram, addr));
             }
             if (hdr & 0x800000) break;
             addr = hdr & 0x1FFFFC;
@@ -143,11 +142,11 @@ static void dma_run(psx_bus_t *b, int ch)
         while (words--) {
             if (from_ram) {
                 uint32_t v = mem_r32(b->ram, addr);
-                if (ch == 2) gpu_stub_gp0(v);
+                if (ch == 2) gpu_gp0(v);
                 /* SPU (4), MDEC (0) y otros: se ignoran en esta etapa */
             } else {
                 uint32_t v = 0;
-                if (ch == 2) v = gpu_stub_read();
+                if (ch == 2) v = gpu_read();
                 mem_w32(b->ram, addr, v);
                 psx_bus_ram_written(b, addr);
             }
@@ -273,7 +272,7 @@ void psx_bus_tick(psx_bus_t *b, uint32_t cycles)
     b->vblank_cycles += cycles;
     if (b->vblank_cycles >= VBLANK_PERIOD) {
         b->vblank_cycles -= VBLANK_PERIOD;
-        b->gpustat ^= 0x80000000u; /* campo entrelazado par/impar */
+        gpu_vblank();
         psx_bus_irq(b, IRQ_VBLANK);
     }
 }
@@ -300,8 +299,8 @@ static uint32_t io_read(psx_bus_t *b, uint32_t pa, int size)
         if (off == 0x800) return 0x18;         /* FIFO de parámetros vacía */
         return 0;
     }
-    if (off == 0x810) return gpu_stub_read();
-    if (off == 0x814) return gpu_stub_stat(b->gpustat);
+    if (off == 0x810) return gpu_read();
+    if (off == 0x814) return gpu_stat();
     if (off >= 0x820 && off < 0x828) return 0; /* MDEC (stub) */
     if (off >= 0xC00 && off < 0x1000) {        /* SPU */
         uint32_t r = (off - 0xC00) >> 1;
@@ -330,8 +329,8 @@ static void io_write(psx_bus_t *b, uint32_t pa, uint32_t v, int size)
     if (off >= 0x80 && off < 0x100) { dma_write(b, (off - 0x80) & ~3u, v); return; }
     if (off >= 0x100 && off < 0x130) { timer_write(b, (off - 0x100) & ~3u, v); return; }
     if (off >= 0x800 && off < 0x804) return;   /* CD-ROM (stub) */
-    if (off == 0x810) { gpu_stub_gp0(v); return; }
-    if (off == 0x814) { gpu_stub_gp1(v, &b->gpustat); return; }
+    if (off == 0x810) { gpu_gp0(v); return; }
+    if (off == 0x814) { gpu_gp1(v); return; }
     if (off >= 0x820 && off < 0x828) return;   /* MDEC (stub) */
     if (off >= 0xC00 && off < 0x1000) {        /* SPU */
         uint32_t r = (off - 0xC00) >> 1;

@@ -17,7 +17,7 @@
 #include <stdbool.h>
 #include "cpu.h"
 
-#define DR_CODE_SIZE     (2u * 1024u * 1024u)
+#define DR_CODE_SIZE     (1536u * 1024u)
 #define DR_HASH_BITS     14
 #define DR_HASH_SIZE     (1u << DR_HASH_BITS)
 #define DR_MAX_BLOCKS    16384
@@ -43,7 +43,7 @@ typedef struct {
     int32_t  link_head;   /* enlaces directos que llegan a este bloque */
 } dr_block_t;
 
-#define DR_MAX_LINKS 32768
+#define DR_MAX_LINKS 16384
 typedef struct {
     uint32_t site_off;    /* byte del salto 'j' dentro del buffer de código */
     uint32_t target_pc;   /* pc PS1 de destino */
