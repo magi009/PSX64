@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include "../src/psx/cpu.h"
 #include "../src/psx/bus.h"
 #include "../src/psx/dynarec.h"
@@ -33,6 +34,9 @@
 #define STACK_SIZE    0x10000u
 #define FAKE_HELPER   0x80800000u
 #define FAKE_RET      0x80900000u
+#define FAKE_HPC      0x80A00000u
+#define FAKE_HCODE    0x80B00000u
+#define FAKE_BUS      0x80C00000u
 
 static psx_bus_t bus;
 static psx_cpu_t cpu;
@@ -49,6 +53,9 @@ static uint8_t *xlate(uint32_t a, uint32_t size)
         { FAKE_CP,    DR_NUM_PAGES,       dr->code_page },
         { FAKE_CODE,  DR_CODE_SIZE,       dr->code },
         { FAKE_STACK, STACK_SIZE,         stack_mem },
+        { FAKE_HPC,   sizeof(dr->hash_pc),   (uint8_t *)dr->hash_pc },
+        { FAKE_HCODE, sizeof(dr->hash_code), (uint8_t *)dr->hash_code },
+        { FAKE_BUS,   sizeof(psx_bus_t),  (uint8_t *)&bus },
     };
     for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++)
         if (a >= map[i].base && a + size <= map[i].base + map[i].len)
@@ -67,32 +74,33 @@ static void need_sx(int64_t v, const char *what, uint32_t pc)
     }
 }
 
-/* Ejecuta código generado desde 'entry' hasta volver a FAKE_RET */
-static void sim_call(dr_t *d, uint32_t entry)
+/* Simula dr->enter: trampolín con (cpu, código, presupuesto) */
+static int32_t sim_enter(dr_t *d, uint32_t code_addr, int32_t budget)
 {
-    (void)d;
     int64_t R[32] = {0}, HI = 0, LO = 0;
     R[4] = sx32(FAKE_CPU);
+    R[5] = sx32(code_addr);
+    R[6] = budget;
     R[29] = sx32(FAKE_STACK + STACK_SIZE);
     R[31] = sx32(FAKE_RET);
     R[28] = 0x1234; /* gp: el código no debe tocarlo */
-    int64_t s_in[4] = { R[16] = 0x1111, R[17] = 0x2222, R[18] = 0x3333, R[19] = 0x4444 };
+    int64_t s_in[8];
+    for (int i = 0; i < 8; i++) s_in[i] = R[16 + i] = 0x1111 * (i + 1);
+    R[30] = 0x7777;
 
-    uint32_t pc = entry, npc = entry + 4;
-    for (uint64_t guard = 0; guard < 10000000; guard++) {
+    uint32_t pc = d->tgt.code + d->tramp_off, npc = pc + 4;
+    for (uint64_t guard = 0; guard < 50000000; guard++) {
         if (pc == FAKE_RET) {
-            if (R[29] != sx32(FAKE_STACK + STACK_SIZE) || R[28] != 0x1234 ||
-                R[16] != s_in[0] || R[17] != s_in[1] || R[18] != s_in[2] || R[19] != s_in[3]) {
-                fprintf(stderr, "SIM: registros preservados corruptos al volver\n");
-                exit(2);
-            }
-            return;
+            bool ok = R[29] == sx32(FAKE_STACK + STACK_SIZE) && R[28] == 0x1234 && R[30] == 0x7777;
+            for (int i = 0; i < 8; i++) ok = ok && R[16 + i] == s_in[i];
+            if (!ok) { fprintf(stderr, "SIM: registros preservados corruptos al volver\n"); exit(2); }
+            return (int32_t)R[2];
         }
         if (pc >= FAKE_HELPER && pc < FAKE_HELPER + 16 * DRH_COUNT) {
             int h = (pc - FAKE_HELPER) / 16;
-            uint32_t ret = dr_helpers[h](&cpu, (uint32_t)R[5], (uint32_t)R[6], (uint32_t)R[7]);
             if ((uint32_t)R[4] != FAKE_CPU) { fprintf(stderr, "SIM: a0 != cpu en helper\n"); exit(2); }
-            /* los helpers destruyen temporales (como haría C) */
+            uint32_t ret = dr_helpers[h](&cpu, (uint32_t)R[5], (uint32_t)R[6], (uint32_t)R[7]);
+            /* los helpers destruyen los registros temporales (como haría C) */
             for (int r = 1; r <= 15; r++) R[r] = 0x0BADBAD0 + r;
             R[24] = R[25] = 0x0BADBAD0;
             R[2] = sx32(ret);
@@ -147,6 +155,7 @@ static void sim_call(dr_t *d, uint32_t entry)
             default: fprintf(stderr, "SIM: SPECIAL %d no soportado en %08X\n", fn, cur); exit(2);
             }
             break;
+        case 2: npc = ((cur + 4) & 0xF0000000u) | ((ins & 0x3FFFFFF) << 2); break;
         case 1:
             if (rt == 0) { if (s < 0) npc = btgt; }
             else if (rt == 1) { if (s >= 0) npc = btgt; }
@@ -186,6 +195,8 @@ static void sim_call(dr_t *d, uint32_t entry)
     exit(2);
 }
 
+static void sim_unused(void) { (void)sim_insns; }
+
 static void setup_dr(void)
 {
     dr = calloc(1, sizeof(*dr));
@@ -193,8 +204,13 @@ static void setup_dr(void)
     dr->tgt.ram = FAKE_RAM;
     dr->tgt.code_page = FAKE_CP;
     dr->tgt.code = FAKE_CODE;
+    dr->tgt.hash_pc = FAKE_HPC;
+    dr->tgt.hash_code = FAKE_HCODE;
+    dr->tgt.irq_dirty = FAKE_BUS + (uint32_t)offsetof(psx_bus_t, irq_dirty);
     for (int i = 0; i < DRH_COUNT; i++) dr->tgt.helper[i] = FAKE_HELPER + 16 * i;
-    dr->call = sim_call;
+    dr_emit_runtime(dr);
+    dr->enter = sim_enter;
+    sim_unused();
 }
 
 /* ------------------------------------------------------------------ */
@@ -430,10 +446,11 @@ static int bios_test(const char *bios_path, const char *exe_path, uint32_t mcycl
         }
         gp0[engine] = gpu_stub_gp0_count();
         if (engine)
-            printf("dynarec: %u bloques compilados, %u invalidados, %u vaciados, %u bloques interpretados,"
-                   " %llu ejecuciones de bloque, %.1f instr. N64 por instr. PS1 (simulado)\n",
+            printf("dynarec: %u bloques compilados, %u invalidados, %u vaciados, %u interpretados,"
+                   " %u bucles de espera, %llu entradas desde C, codigo %u KB,"
+                   " %.1f instr. N64 por instr. PS1 (simulado)\n",
                    dr->stat_compiled, dr->stat_invalidated, dr->stat_flushes, dr->stat_interp_blocks,
-                   (unsigned long long)dr->stat_block_runs,
+                   dr->stat_idle, (unsigned long long)dr->stat_entries, dr->code_used / 1024,
                    cpu.instr_count ? (double)sim_insns / (double)cpu.instr_count : 0.0);
     }
     tty_buf[0][tty_len[0]] = tty_buf[1][tty_len[1]] = 0;

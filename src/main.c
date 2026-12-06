@@ -108,8 +108,9 @@ static void draw(bool paused, uint32_t speed_pct)
            (unsigned long)speed_pct, (unsigned long)gpu_stub_gp0_count(),
            (unsigned long)cpu.gte_warned);
     if (dr && use_dr)
-        printf("bloques %lu  codigo %luK  R=cambiar\n",
-               (unsigned long)dr->stat_compiled, (unsigned long)(dr->code_used / 1024));
+        printf("bloques %lu  enlaces %lu  cod %luK  R=cambiar\n",
+               (unsigned long)dr->stat_compiled, (unsigned long)dr->stat_links,
+               (unsigned long)(dr->code_used / 1024));
     else
         printf("R=cambiar\n");
     printf("--------------------------------------\n");
