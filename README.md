@@ -44,7 +44,7 @@ make -f Makefile.host                    # compila psx_host
 
 ```
 /psx/bios.bin     BIOS de PS1, 512 KB (también acepta scph1001.bin, scph5501.bin, scph7001.bin...)
-/psx/disc.bin     (opcional) imagen de disco cruda, 2352 bytes por sector (o disc.iso, 2048)
+/psx/Juego.bin    (opcional) imágenes de disco, con el nombre que quieras (.bin 2352 o .iso 2048)
 /psx/test.exe     (opcional) un PS-X EXE que se carga al llegar al shell
 psx64.z64         la ROM, donde quieras
 ```
@@ -52,8 +52,12 @@ psx64.z64         la ROM, donde quieras
 Por ahora se lee un solo archivo .bin (la pista de datos). Si tu copia
 tiene varios .bin (pistas de audio aparte), usa el de la pista 1.
 
+Al abrir psx64 aparece un menú con los discos de `/psx`: elige con la cruceta
+y arranca con A (o "sin disco" para ir al menú de la BIOS). La BIOS de 512 KB
+no aparece en la lista aunque termine en .bin.
+
 **Disco de prueba:** GitHub Actions genera `disco_prueba.bin`, una imagen de
-CD con `hola.exe` dentro. Cópiala como `/psx/disc.bin`: la BIOS la arranca
+CD con `hola.exe` dentro. Cópiala en `/psx/`: la BIOS la arranca
 como si fuera un juego y aparece "Hola desde PSX64!" (con L se ve el texto).
 También se puede generar a mano:
 `python3 tools/mkhola.py hola.exe && python3 tools/mkdisc.py hola.exe disco.bin`

@@ -3,8 +3,9 @@
  *
  * Archivos en la microSD:
  *   sd:/psx/bios.bin    BIOS de PS1 (512 KB, volcada de tu consola)
- *   sd:/psx/disc.bin    (opcional) imagen de disco cruda (2352 bytes/sector)
- *   sd:/psx/disc.iso    (opcional) imagen de disco ISO (2048 bytes/sector)
+ *   sd:/psx/(nombre).bin  imágenes de disco crudas (2352 bytes/sector)
+ *   sd:/psx/(nombre).iso  imágenes de disco ISO (2048 bytes/sector)
+ * Al arrancar aparece un menú para elegir el disco (o ninguno).
  *   sd:/psx/test.exe    (opcional) PS-X EXE que se carga al llegar al shell
  *
  * Controles: START = reiniciar, Z = pausar/continuar,
@@ -16,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "psx/cpu.h"
 #include "psx/bus.h"
@@ -111,20 +113,93 @@ static bool disc_read(void *user, uint32_t lba, uint8_t *out)
     return fread(out, 1, (size_t)sz, disc) == (size_t)sz;
 }
 
-static void open_disc(void)
+#define DISC_DIR   "sd:/psx"
+#define MAX_DISCS  64
+#define NAME_LEN   128
+
+static char disc_names[MAX_DISCS][NAME_LEN];
+static int ndiscs;
+
+static bool ends_with(const char *s, const char *ext)
 {
-    static const struct { const char *path; bool raw; } cand[] = {
-        { "sd:/psx/disc.bin", true }, { "sd:/psx/disc.iso", false },
-    };
-    for (size_t i = 0; i < sizeof(cand) / sizeof(cand[0]); i++) {
-        FILE *f = fopen(cand[i].path, "rb");
-        if (!f) continue;
-        fseek(f, 0, SEEK_END);
-        long n = ftell(f);
-        disc = f;
-        disc_raw = cand[i].raw;
-        cdrom_set_disc(disc_read, NULL, disc_raw, (uint32_t)(n / (disc_raw ? 2352 : 2048)));
-        return;
+    size_t a = strlen(s), b = strlen(ext);
+    return a > b && strcasecmp(s + a - b, ext) == 0;
+}
+
+static int cmp_names(const void *a, const void *b)
+{
+    return strcasecmp((const char *)a, (const char *)b);
+}
+
+/* Busca imágenes .bin/.iso en sd:/psx (la BIOS, de 512 KB, se ignora) */
+static void scan_discs(void)
+{
+    dir_t dir = {0};
+    ndiscs = 0;
+    if (dir_findfirst(DISC_DIR, &dir) != 0) return;
+    do {
+        if (dir.d_type != DT_REG) continue;
+        if (!ends_with(dir.d_name, ".bin") && !ends_with(dir.d_name, ".iso")) continue;
+        if (dir.d_size == 512 * 1024) continue;
+        if (ndiscs >= MAX_DISCS) break;
+        strncpy(disc_names[ndiscs], dir.d_name, NAME_LEN - 1);
+        disc_names[ndiscs][NAME_LEN - 1] = 0;
+        ndiscs++;
+    } while (dir_findnext(DISC_DIR, &dir) == 0);
+    qsort(disc_names, (size_t)ndiscs, NAME_LEN, cmp_names);
+}
+
+static bool open_disc(const char *name)
+{
+    char path[NAME_LEN + 16];
+    snprintf(path, sizeof(path), DISC_DIR "/%s", name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    /* .iso = 2048 bytes por sector; .bin = 2352 (salvo que el tamaño diga otra cosa) */
+    bool raw = !ends_with(name, ".iso");
+    if (raw && n % 2352 != 0 && n % 2048 == 0) raw = false;
+    disc = f;
+    disc_raw = raw;
+    cdrom_set_disc(disc_read, NULL, disc_raw, (uint32_t)(n / (disc_raw ? 2352 : 2048)));
+    return true;
+}
+
+/* Menú de selección: devuelve el índice del disco o -1 para arrancar sin disco */
+static int choose_disc(void)
+{
+    const int rows = 22;
+    int sel = ndiscs > 0 ? 1 : 0;      /* 0 = sin disco */
+    int top = 0;
+    for (;;) {
+        joypad_poll();
+        joypad_buttons_t b = joypad_get_buttons_pressed(JOYPAD_PORT_1);
+        int total = ndiscs + 1;
+        if (b.d_down) sel = (sel + 1) % total;
+        if (b.d_up) sel = (sel + total - 1) % total;
+        if (b.a || b.start) return sel - 1;
+        if (sel < top) top = sel;
+        if (sel >= top + rows) top = sel - rows + 1;
+
+        surface_t *fb = display_get();
+        graphics_fill_screen(fb, graphics_make_color(10, 10, 40, 255));
+        graphics_set_color(0xFFFFFFFF, 0);
+        graphics_draw_text(fb, 8, 6, "PSX64 - Elige un disco (sd:/psx)");
+        for (int i = top; i < total && i < top + rows; i++) {
+            int y = 22 + (i - top) * 9;
+            char line[40];
+            if (i == 0) snprintf(line, sizeof(line), "(sin disco - menu de la BIOS)");
+            else snprintf(line, sizeof(line), "%.37s", disc_names[i - 1]);
+            if (i == sel) {
+                graphics_draw_box(fb, 4, y - 1, 312, 9, graphics_make_color(60, 90, 200, 255));
+            }
+            graphics_draw_text(fb, 8, y, line);
+        }
+        if (ndiscs == 0)
+            graphics_draw_text(fb, 8, 22 + 2 * 9, "No hay .bin ni .iso en sd:/psx");
+        graphics_draw_text(fb, 8, 226, "Arriba/Abajo: elegir   A: arrancar");
+        display_show(fb);
     }
 }
 
@@ -237,7 +312,10 @@ int main(void)
     dr = malloc(sizeof(dr_t));
     if (dr && !dr_init(dr, &cpu)) { free(dr); dr = NULL; }
 
-    open_disc();
+    scan_discs();
+    int choice = choose_disc();
+    if (choice >= 0 && !open_disc(disc_names[choice]))
+        fatal("No se pudo abrir el disco elegido");
 
     uint32_t exe_size = 0;
     uint8_t *exe = load_file("sd:/psx/test.exe", &exe_size);
