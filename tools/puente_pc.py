@@ -40,7 +40,7 @@ FTDI_VID = 0x0403
 
 class SC64:
     def __init__(self, port):
-        self.ser = serial.Serial(port, timeout=0.5, write_timeout=5)
+        self.ser = serial.Serial(port, baudrate=115200, timeout=0.5, write_timeout=5)
         self._reset()
         self.lock = threading.Lock()
         self.responses = []
@@ -126,6 +126,21 @@ class SC64:
             pass
 
 
+def probe(dev):
+    """Intenta identificar un SummerCart64; devuelve (sc, mensaje)."""
+    try:
+        sc = SC64(dev)
+    except Exception as e:
+        return None, f"no se pudo abrir: {e}"
+    ok, d = sc.call(b"v")
+    if ok and d[:4] == b"SCv2":
+        return sc, "OK"
+    sc.close()
+    if ok is None:
+        return None, "no respondió (¿firmware del SummerCart64 antiguo? Actualízalo con sc64deployer)"
+    return None, f"respuesta inesperada: {d!r}"
+
+
 def find_port():
     cands = []
     for p in serial.tools.list_ports.comports():
@@ -133,14 +148,10 @@ def find_port():
         if p.vid == FTDI_VID or "SC64" in desc.upper():
             cands.append(p.device)
     for dev in cands:
-        try:
-            sc = SC64(dev)
-            ok, d = sc.call(b"v")
-            if ok and d[:4] == b"SCv2":
-                return sc, dev
-            sc.close()
-        except Exception:
-            pass
+        sc, msg = probe(dev)
+        if sc:
+            return sc, dev
+        print(f"{dev}: {msg}")
     return None, None
 
 
@@ -200,10 +211,9 @@ def main():
         return
 
     if args.puerto:
-        sc = SC64(args.puerto)
-        ok, d = sc.call(b"v")
-        if not ok or d[:4] != b"SCv2":
-            print(f"{args.puerto} no responde como SummerCart64 (respuesta: {d!r})")
+        sc, msg = probe(args.puerto)
+        if not sc:
+            print(f"{args.puerto}: {msg}")
             return
         dev = args.puerto
     else:
