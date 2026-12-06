@@ -35,7 +35,15 @@ jobs:
       - name: Compilar psx64.z64
         run: make -j"$(nproc)"
 
+      - name: Compilar bridge_test.z64 (prueba del cartucho puente)
+        run: make -C bridge_test -j"$(nproc)"
+
       - uses: actions/upload-artifact@v4
         with:
           name: psx64
           path: psx64.z64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge_test
+          path: bridge_test/bridge_test.z64

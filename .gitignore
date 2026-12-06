@@ -6,3 +6,4 @@ cpu_tests
 *.bin
 *.BIN
 *.exe
+bridge_test/filesystem/
