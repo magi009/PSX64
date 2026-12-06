@@ -36,5 +36,44 @@ uint32_t gpu_frame_count(void);     /* vblanks vistos */
 /* Estadísticas */
 uint32_t gpu_gp0_count(void);
 uint32_t gpu_prims_count(void);
+uint32_t gpu_hw_prims_count(void);
+
+/* ---------------------------------------------------------------- */
+/* Aceleración por hardware (RDP de la N64)                         */
+/*
+ * Con un backend activo, todo lo dibujado vive en 'target': una copia de
+ * la VRAM de 1024x512 en formato N64 RGBA5551. La VRAM en formato PS1
+ * sigue siendo la fuente de texturas, CLUT y transferencias.
+ * Cada función devuelve false si no puede dibujar la primitiva; entonces
+ * se dibuja por software sobre 'target' (tras esperar al hardware).
+ */
+typedef struct { int x, y; uint8_t r, g, b; } gpu_hw_vtx_t;
+
+typedef struct {
+    bool semi;              /* semitransparencia activa */
+    int semi_mode;          /* 0: B/2+F/2  1: B+F  2: B-F  3: B+F/4 */
+    int da_x1, da_y1, da_x2, da_y2;   /* área de dibujo (inclusiva) */
+} gpu_hw_draw_t;
+
+typedef struct {
+    bool (*triangle)(const gpu_hw_vtx_t v[3], bool shaded, const gpu_hw_draw_t *d);
+    bool (*rect)(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, const gpu_hw_draw_t *d);
+    bool (*fill)(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b);
+    void (*sync)(void);     /* esperar a que el hardware termine */
+    uint16_t *target;       /* 1024x512, formato N64 */
+} gpu_hw_ops_t;
+
+void      gpu_set_hw(const gpu_hw_ops_t *ops);   /* NULL = sólo software */
+uint16_t *gpu_hw_target(void);                   /* NULL si no hay backend */
+void      gpu_hw_sync(void);
+
+static inline uint16_t gpu_ps1_to_n64(uint16_t c)
+{
+    return (uint16_t)(((c & 0x1F) << 11) | ((c & 0x3E0) << 1) | ((c >> 9) & 0x3E) | (c >> 15));
+}
+static inline uint16_t gpu_n64_to_ps1(uint16_t c)
+{
+    return (uint16_t)(((c >> 11) & 0x1F) | (((c >> 6) & 0x1F) << 5) | (((c >> 1) & 0x1F) << 10) | ((c & 1) << 15));
+}
 
 #endif

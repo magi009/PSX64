@@ -14,6 +14,32 @@
 #include <string.h>
 
 static uint16_t *vram;
+static const gpu_hw_ops_t *hw;   /* backend de hardware (o NULL) */
+static uint16_t *tgt;            /* destino de dibujo en formato N64 (o NULL) */
+static bool hw_dirty;            /* el hardware puede tener trabajo pendiente */
+static uint32_t hw_prims;
+
+void gpu_hw_sync(void)
+{
+    if (hw && hw_dirty) { if (hw->sync) hw->sync(); hw_dirty = false; }
+}
+
+uint16_t *gpu_hw_target(void) { return tgt; }
+uint32_t gpu_hw_prims_count(void) { return hw_prims; }
+
+void gpu_set_hw(const gpu_hw_ops_t *ops)
+{
+    gpu_hw_sync();
+    hw = ops;
+    tgt = ops ? ops->target : NULL;
+    hw_dirty = false;
+    if (tgt && vram)   /* copiar lo que ya hay para no perder la imagen */
+        for (int i = 0; i < VRAM_W * VRAM_H; i++) tgt[i] = gpu_ps1_to_n64(vram[i]);
+}
+
+static inline void hw_used(void) { hw_dirty = true; hw_prims++; }
+
+static inline void hw_draw_state(gpu_hw_draw_t *d, bool semi, int semi_mode);
 
 enum { T_NONE, T_TO_VRAM, T_FROM_VRAM, T_POLYLINE };
 
@@ -125,7 +151,16 @@ static inline uint16_t blend(uint16_t b, uint16_t f, int mode)
 
 static inline void put(int x, int y, uint16_t c, bool semi, int semi_mode)
 {
-    uint16_t *p = &vram[(y & 511) * VRAM_W + (x & 1023)];
+    int i = (y & 511) * VRAM_W + (x & 1023);
+    if (tgt) {
+        uint16_t bg = gpu_n64_to_ps1(tgt[i]);
+        if (g.mask_check && (bg & 0x8000)) return;
+        uint16_t m = c & 0x8000;
+        if (semi) c = blend(bg, c, semi_mode);
+        tgt[i] = gpu_ps1_to_n64((uint16_t)((c & 0x7FFF) | m | (g.mask_set ? 0x8000 : 0)));
+        return;
+    }
+    uint16_t *p = &vram[i];
     if (g.mask_check && (*p & 0x8000)) return;
     uint16_t m = c & 0x8000;
     if (semi) c = blend(*p, c, semi_mode);
@@ -219,6 +254,27 @@ static void draw_tri(const vtx_t *a, const vtx_t *b, const vtx_t *c, const prim_
     const vtx_t *v0 = a, *v1 = b, *v2 = c;
     int64_t area = edge(v0, v1, v2->x, v2->y);
     if (area == 0) return;
+
+    if (hw && hw->triangle && !p->textured && !g.mask_check && !g.mask_set) {
+        int minx = a->x, maxx = a->x, miny = a->y, maxy = a->y;
+        const vtx_t *vv[2] = { b, c };
+        for (int i = 0; i < 2; i++) {
+            if (vv[i]->x < minx) minx = vv[i]->x;
+            if (vv[i]->x > maxx) maxx = vv[i]->x;
+            if (vv[i]->y < miny) miny = vv[i]->y;
+            if (vv[i]->y > maxy) maxy = vv[i]->y;
+        }
+        if (maxx - minx >= 1024 || maxy - miny >= 512) return;
+        gpu_hw_vtx_t hv[3] = {
+            { a->x, a->y, (uint8_t)a->r, (uint8_t)a->g, (uint8_t)a->b },
+            { b->x, b->y, (uint8_t)b->r, (uint8_t)b->g, (uint8_t)b->b },
+            { c->x, c->y, (uint8_t)c->r, (uint8_t)c->g, (uint8_t)c->b },
+        };
+        gpu_hw_draw_t d;
+        hw_draw_state(&d, p->semi, p->semi_mode);
+        if (hw->triangle(hv, p->shaded, &d)) { hw_used(); return; }
+    }
+    gpu_hw_sync();
     if (area < 0) { const vtx_t *t = v1; v1 = v2; v2 = t; area = -area; }
 
     int minx = v0->x, maxx = v0->x, miny = v0->y, maxy = v0->y;
@@ -369,6 +425,13 @@ static void cmd_rect(void)
     uint16_t flat = (uint16_t)((r >> 3) | ((gg >> 3) << 5) | ((bb >> 3) << 10));
     int semi_mode = (int)(g.texpage >> 5) & 3;
 
+    if (hw && hw->rect && !textured && !g.mask_check && !g.mask_set) {
+        gpu_hw_draw_t d;
+        hw_draw_state(&d, semi, semi_mode);
+        if (hw->rect(x0, y0, w, h, (uint8_t)r, (uint8_t)gg, (uint8_t)bb, &d)) { hw_used(); g.prims++; return; }
+    }
+    gpu_hw_sync();
+
     for (int y = 0; y < h; y++) {
         int py = y0 + y;
         if (py < g.da_y1 || py > g.da_y2) continue;
@@ -390,6 +453,7 @@ static void cmd_rect(void)
 
 static void draw_line(int x0, int y0, uint32_t c0, int x1, int y1, uint32_t c1, bool shaded, bool semi)
 {
+    gpu_hw_sync();
     int dx = x1 - x0, dy = y1 - y0;
     int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
     if (adx >= 1024 || ady >= 512) return;
@@ -423,13 +487,32 @@ static void cmd_line(void)
 
 static void cmd_fill(void)
 {
-    uint16_t c = rgb24_to_15(g.fifo[0]);
+    uint32_t c24 = g.fifo[0];
+    uint16_t c = rgb24_to_15(c24);
     int x = g.fifo[1] & 0x3F0, y = (g.fifo[1] >> 16) & 0x1FF;
     int w = ((g.fifo[2] & 0x3FF) + 0xF) & ~0xF, h = (g.fifo[2] >> 16) & 0x1FF;
+    g.prims++;
+    if (hw && hw->fill && x + w <= VRAM_W && y + h <= VRAM_H && w > 0 && h > 0) {
+        if (hw->fill(x, y, w, h, (uint8_t)c24, (uint8_t)(c24 >> 8), (uint8_t)(c24 >> 16))) { hw_used(); return; }
+    }
+    gpu_hw_sync();
+    uint16_t *dst = tgt ? tgt : vram;
+    uint16_t v = tgt ? gpu_ps1_to_n64(c) : c;
     for (int j = 0; j < h; j++)
         for (int i = 0; i < w; i++)
-            vram[((y + j) & 511) * VRAM_W + ((x + i) & 1023)] = c;
-    g.prims++;
+            dst[((y + j) & 511) * VRAM_W + ((x + i) & 1023)] = v;
+}
+
+static void copy_buf(uint16_t *buf, int sx, int sy, int dx, int dy, int w, int h, bool n64fmt)
+{
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++) {
+            uint16_t c = buf[((sy + j) & 511) * VRAM_W + ((sx + i) & 1023)];
+            uint16_t *d = &buf[((dy + j) & 511) * VRAM_W + ((dx + i) & 1023)];
+            uint16_t dm = n64fmt ? (*d & 1) : (*d & 0x8000);
+            if (g.mask_check && dm) continue;
+            *d = c | (g.mask_set ? (n64fmt ? 1 : 0x8000) : 0);
+        }
 }
 
 static void cmd_copy(void)
@@ -438,17 +521,14 @@ static void cmd_copy(void)
     int dx = g.fifo[2] & 0x3FF, dy = (g.fifo[2] >> 16) & 0x1FF;
     int w = (int)(((g.fifo[3] & 0xFFFF) - 1) & 0x3FF) + 1;
     int h = (int)((((g.fifo[3] >> 16) & 0xFFFF) - 1) & 0x1FF) + 1;
-    for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++) {
-            uint16_t c = vram[((sy + j) & 511) * VRAM_W + ((sx + i) & 1023)];
-            uint16_t *d = &vram[((dy + j) & 511) * VRAM_W + ((dx + i) & 1023)];
-            if (g.mask_check && (*d & 0x8000)) continue;
-            *d = c | (g.mask_set ? 0x8000 : 0);
-        }
+    gpu_hw_sync();
+    copy_buf(vram, sx, sy, dx, dy, w, h, false);
+    if (tgt) copy_buf(tgt, sx, sy, dx, dy, w, h, true);
 }
 
 static void start_transfer(int mode)
 {
+    gpu_hw_sync();
     g.tx = g.fifo[1] & 0x3FF;
     g.ty = (g.fifo[1] >> 16) & 0x1FF;
     g.tw = (int)(((g.fifo[2] & 0xFFFF) - 1) & 0x3FF) + 1;
@@ -460,15 +540,20 @@ static void start_transfer(int mode)
 static void transfer_pixel_in(uint16_t c)
 {
     if (g.cy >= g.th) return;
-    uint16_t *d = &vram[((g.ty + g.cy) & 511) * VRAM_W + ((g.tx + g.cx) & 1023)];
-    if (!(g.mask_check && (*d & 0x8000))) *d = c | (g.mask_set ? 0x8000 : 0);
+    int i = ((g.ty + g.cy) & 511) * VRAM_W + ((g.tx + g.cx) & 1023);
+    uint16_t *d = &vram[i];
+    if (!(g.mask_check && (*d & 0x8000))) {
+        *d = c | (g.mask_set ? 0x8000 : 0);
+        if (tgt) tgt[i] = gpu_ps1_to_n64(*d);
+    }
     if (++g.cx >= g.tw) { g.cx = 0; g.cy++; }
 }
 
 static uint16_t transfer_pixel_out(void)
 {
     if (g.cy >= g.th) return 0;
-    uint16_t c = vram[((g.ty + g.cy) & 511) * VRAM_W + ((g.tx + g.cx) & 1023)];
+    int i = ((g.ty + g.cy) & 511) * VRAM_W + ((g.tx + g.cx) & 1023);
+    uint16_t c = tgt ? gpu_n64_to_ps1(tgt[i]) : vram[i];
     if (++g.cx >= g.tw) { g.cx = 0; g.cy++; }
     return c;
 }
@@ -654,4 +739,12 @@ void gpu_get_display(gpu_display_t *d)
     if ((g.dmode & 0x24) == 0x24) lines *= 2;        /* 480 entrelazado */
     d->h = (uint16_t)lines;
     d->rgb24 = g.dmode & 0x10;
+}
+
+static inline void hw_draw_state(gpu_hw_draw_t *d, bool semi, int semi_mode)
+{
+    d->semi = semi;
+    d->semi_mode = semi_mode;
+    d->da_x1 = g.da_x1; d->da_y1 = g.da_y1;
+    d->da_x2 = g.da_x2; d->da_y2 = g.da_y2;
 }

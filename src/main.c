@@ -7,7 +7,8 @@
  *
  * Controles: START = reiniciar, Z = pausar/continuar,
  *            R = cambiar entre recompilador e intérprete,
- *            L = información en pantalla (estado / estado + texto / nada)
+ *            L = información en pantalla (estado / estado + texto / nada),
+ *            C-abajo = dibujar con el RDP o por software
  */
 #include <libdragon.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 #include "psx/bus.h"
 #include "psx/gpu.h"
 #include "psx/dynarec.h"
+#include "gpu_rdp.h"
 
 #define PSX_CPU_HZ       33868800u
 #define CYCLES_PER_SLICE 100000u
@@ -99,6 +101,7 @@ static psx_cpu_t cpu;
 static dr_t *dr;
 static bool use_dr = true;
 static int overlay = 1;      /* 0 = nada, 1 = estado, 2 = estado + texto */
+static bool rdp_ok;          /* hay memoria para el backend RDP */
 
 /* ---------- Pantalla de la PS1 -> framebuffer de la N64 ---------- */
 
@@ -157,9 +160,9 @@ static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
     char line[80];
     graphics_set_color(0xFFFFFFFF, 0);
     graphics_draw_box(fb, 0, 0, SCREEN_W, 10, graphics_make_color(0, 0, 0, 255));
-    snprintf(line, sizeof(line), "%s %lu%% GP0 %lu%s",
-             (dr && use_dr) ? "RECOMP" : "INTERP", (unsigned long)speed_pct,
-             (unsigned long)gpu_gp0_count(), paused ? " PAUSA" : "");
+    snprintf(line, sizeof(line), "%s %s %lu%% GP0 %lu%s",
+             (dr && use_dr) ? "RECOMP" : "INTERP", gpu_hw_target() ? "RDP" : "SW",
+             (unsigned long)speed_pct, (unsigned long)gpu_gp0_count(), paused ? " PAUSA" : "");
     graphics_draw_text(fb, 2, 1, line);
     if (overlay == 2) {
         graphics_draw_box(fb, 0, SCREEN_H - 8 * TTY_LINES - 2, SCREEN_W, 8 * TTY_LINES + 2,
@@ -175,6 +178,7 @@ int main(void)
     debug_init_isviewer();
     debug_init_usblog();
     display_init(RESOLUTION_320x240, DEPTH_16_BPP, 3, GAMMA_NONE, FILTERS_RESAMPLE);
+    rdpq_init();
     joypad_init();
 
     if (!debug_init_sdfs("sd:/", -1))
@@ -192,6 +196,10 @@ int main(void)
 
     psx_cpu_init(&cpu, &bus);
     cpu.tty = tty_putc;
+
+    /* el RDP primero: si falta memoria, el recompilador cae al intérprete */
+    rdp_ok = gpu_rdp_init();
+    if (rdp_ok) gpu_set_hw(gpu_rdp_ops());
 
     dr = malloc(sizeof(dr_t));
     if (dr && !dr_init(dr, &cpu)) { free(dr); dr = NULL; }
@@ -218,6 +226,7 @@ int main(void)
         }
         if (btn.z) paused = !paused;
         if (btn.l) overlay = (overlay + 1) % 3;
+        if (btn.c_down && rdp_ok) gpu_set_hw(gpu_hw_target() ? NULL : gpu_rdp_ops());
         if (btn.r && dr) {
             if (!use_dr) {
                 for (int i = 0; i < 4 && (cpu.branch || cpu.delay_slot || cpu.ld_reg); i++)
@@ -247,7 +256,10 @@ int main(void)
         if ((frame != last_frame || paused) && now - last_present >= MIN_FRAME_MS) {
             surface_t *fb = display_try_get();
             if (fb) {
-                blit_psx(fb);
+                gpu_display_t d;
+                gpu_get_display(&d);
+                if (gpu_hw_target() && !d.rgb24) gpu_rdp_present(fb, &d);
+                else blit_psx(fb);
                 draw_overlay(fb, speed_pct, paused);
                 display_show(fb);
                 last_frame = frame;

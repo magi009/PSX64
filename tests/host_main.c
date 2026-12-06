@@ -26,15 +26,74 @@ static uint8_t *read_file(const char *path, uint32_t *size)
     return buf;
 }
 
+/* ---- Backends de prueba (PSX_HW=1: sólo destino, PSX_HW=2: imitación del RDP) ---- */
+static uint16_t hw_target[VRAM_W * VRAM_H];
+
+static void fake_put(int x, int y, int r, int g, int b, const gpu_hw_draw_t *d)
+{
+    if (x < d->da_x1 || x > d->da_x2 || y < d->da_y1 || y > d->da_y2) return;
+    uint16_t c = (uint16_t)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10));
+    hw_target[(y & 511) * VRAM_W + (x & 1023)] = gpu_ps1_to_n64(c);
+}
+
+static bool fake_tri(const gpu_hw_vtx_t v[3], bool shaded, const gpu_hw_draw_t *d)
+{
+    if (d->semi) return false;   /* el RDP real sí lo hace; aquí basta lo opaco */
+    long area = (long)(v[1].x - v[0].x) * (v[2].y - v[0].y) - (long)(v[2].x - v[0].x) * (v[1].y - v[0].y);
+    if (!area) return true;
+    int minx = v[0].x, maxx = v[0].x, miny = v[0].y, maxy = v[0].y;
+    for (int i = 1; i < 3; i++) {
+        if (v[i].x < minx) minx = v[i].x;
+        if (v[i].x > maxx) maxx = v[i].x;
+        if (v[i].y < miny) miny = v[i].y;
+        if (v[i].y > maxy) maxy = v[i].y;
+    }
+    for (int y = miny; y <= maxy; y++)
+        for (int x = minx; x <= maxx; x++) {
+            long w0 = (long)(v[2].x - v[1].x) * (y - v[1].y) - (long)(v[2].y - v[1].y) * (x - v[1].x);
+            long w1 = (long)(v[0].x - v[2].x) * (y - v[2].y) - (long)(v[0].y - v[2].y) * (x - v[2].x);
+            long w2 = (long)(v[1].x - v[0].x) * (y - v[0].y) - (long)(v[1].y - v[0].y) * (x - v[0].x);
+            if (area < 0) { w0 = -w0; w1 = -w1; w2 = -w2; }
+            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+            long A = area < 0 ? -area : area;
+            int r = shaded ? (int)((w0 * v[0].r + w1 * v[1].r + w2 * v[2].r) / A) : v[0].r;
+            int g = shaded ? (int)((w0 * v[0].g + w1 * v[1].g + w2 * v[2].g) / A) : v[0].g;
+            int b = shaded ? (int)((w0 * v[0].b + w1 * v[1].b + w2 * v[2].b) / A) : v[0].b;
+            fake_put(x, y, r, g, b, d);
+        }
+    return true;
+}
+
+static bool fake_rect(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, const gpu_hw_draw_t *d)
+{
+    if (d->semi) return false;
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) fake_put(x + i, y + j, r, g, b, d);
+    return true;
+}
+
+static bool fake_fill(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b)
+{
+    uint16_t c = gpu_ps1_to_n64((uint16_t)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10)));
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) hw_target[(y + j) * VRAM_W + x + i] = c;
+    return true;
+}
+
+static void fake_sync(void) {}
+
+static gpu_hw_ops_t hw_target_only = { NULL, NULL, NULL, fake_sync, hw_target };
+static gpu_hw_ops_t hw_fake_rdp = { fake_tri, fake_rect, fake_fill, fake_sync, hw_target };
+
 static void write_ppm(const char *path, int x0, int y0, int w, int h)
 {
     FILE *f = fopen(path, "wb");
     if (!f) return;
     fprintf(f, "P6\n%d %d\n255\n", w, h);
     uint16_t *v = gpu_vram();
+    uint16_t *t = gpu_hw_target();
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
-            uint16_t c = v[((y0 + y) & 511) * VRAM_W + ((x0 + x) & 1023)];
+            int i = ((y0 + y) & 511) * VRAM_W + ((x0 + x) & 1023);
+            uint16_t c = t ? gpu_n64_to_ps1(t[i]) : v[i];
             uint8_t rgb[3] = { (uint8_t)((c & 31) << 3), (uint8_t)(((c >> 5) & 31) << 3), (uint8_t)(((c >> 10) & 31) << 3) };
             fwrite(rgb, 1, 3, f);
         }
@@ -63,6 +122,9 @@ int main(int argc, char **argv)
 
     psx_cpu_init(&cpu, &bus);
     cpu.tty = tty;
+    const char *hwenv = getenv("PSX_HW");
+    if (hwenv && hwenv[0] == '1') gpu_set_hw(&hw_target_only);
+    if (hwenv && hwenv[0] == '2') gpu_set_hw(&hw_fake_rdp);
 
     uint32_t esize = 0;
     uint8_t *exe = NULL;
@@ -85,8 +147,8 @@ int main(int argc, char **argv)
         write_ppm(path, d.x, d.y, d.w, d.h);
         snprintf(path, sizeof(path), "%s_vram.ppm", argv[4]);
         write_ppm(path, 0, 0, VRAM_W, VRAM_H);
-        fprintf(stderr, "pantalla: %s x=%d y=%d %dx%d%s, primitivas %u\n", d.enabled ? "activa" : "apagada",
-                d.x, d.y, d.w, d.h, d.rgb24 ? " 24bit" : "", gpu_prims_count());
+        fprintf(stderr, "pantalla: %s x=%d y=%d %dx%d%s, primitivas %u (hardware %u)\n", d.enabled ? "activa" : "apagada",
+                d.x, d.y, d.w, d.h, d.rgb24 ? " 24bit" : "", gpu_prims_count(), gpu_hw_prims_count());
     }
     fprintf(stderr, "\n--- %llu instrucciones, PC=%08X, GP0=%u, E/S sin manejar: %u lect / %u escr (última %08X), GTE: %u ---\n",
             (unsigned long long)cpu.instr_count, cpu.pc, gpu_gp0_count(),
