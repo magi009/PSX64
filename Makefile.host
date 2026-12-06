@@ -1,0 +1,23 @@
+# Compilación en el PC (Linux / macOS / WSL) para pruebas y depuración.
+#   make -f Makefile.host test     -> pruebas unitarias del CPU
+#   make -f Makefile.host          -> ./psx_host bios.bin [prog.exe]
+
+CC      ?= cc
+CFLAGS  ?= -O2 -g -std=gnu11 -Wall -Wextra
+CORE    := src/psx/cpu.c src/psx/bus.c src/psx/gpu_stub.c
+
+all: psx_host cpu_tests
+
+psx_host: tests/host_main.c $(CORE) src/psx/*.h
+	$(CC) $(CFLAGS) -o $@ tests/host_main.c $(CORE)
+
+cpu_tests: tests/cpu_tests.c $(CORE) src/psx/*.h
+	$(CC) $(CFLAGS) -o $@ tests/cpu_tests.c $(CORE)
+
+test: cpu_tests
+	./cpu_tests
+
+clean:
+	rm -f psx_host cpu_tests
+
+.PHONY: all test clean

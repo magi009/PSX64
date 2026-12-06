@@ -1,0 +1,37 @@
+# Compila psx64.z64 en GitHub cada vez que subes cambios.
+# La ROM aparece en la pestaña "Actions" -> la ejecución -> "Artifacts".
+name: Compilar ROM
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pruebas del CPU en el PC
+        run: make -f Makefile.host test
+
+  rom:
+    runs-on: ubuntu-latest
+    container: ghcr.io/dragonminded/libdragon:preview
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar libdragon (rama preview)
+        run: |
+          export N64_INST=${N64_INST:-/n64_toolchain}
+          git clone --depth 1 -b preview https://github.com/DragonMinded/libdragon /tmp/libdragon
+          make -C /tmp/libdragon -j"$(nproc)" install tools-install
+
+      - name: Compilar psx64.z64
+        run: |
+          export N64_INST=${N64_INST:-/n64_toolchain}
+          make -j"$(nproc)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psx64
+          path: psx64.z64

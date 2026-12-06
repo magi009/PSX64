@@ -1,0 +1,172 @@
+/*
+ * PSX64 - Emulador de PlayStation para Nintendo 64 / Analogue 3D
+ * Etapa 1: CPU R3000A + mapa de memoria + carga de BIOS/EXE desde la SD
+ * del SummerCart64. La salida es texto (TTY de la BIOS y estado del CPU).
+ *
+ * Archivos en la microSD:
+ *   sd:/psx/bios.bin    BIOS de PS1 (512 KB, volcada de tu consola)
+ *   sd:/psx/test.exe    (opcional) PS-X EXE que se carga al llegar al shell
+ *
+ * Controles: START = reiniciar, Z = pausar/continuar
+ */
+#include <libdragon.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "psx/cpu.h"
+#include "psx/bus.h"
+#include "psx/gpu_stub.h"
+
+#define PSX_CPU_HZ       33868800u
+#define CYCLES_PER_SLICE 200000u      /* ciclos PSX entre redibujos */
+
+/* ---------- Buffer de pantalla para el TTY ---------- */
+#define TTY_COLS  38
+#define TTY_LINES 20
+
+static char tty_lines[TTY_LINES][TTY_COLS + 1];
+static int  tty_row, tty_col;
+
+static void tty_newline(void)
+{
+    tty_row = (tty_row + 1) % TTY_LINES;
+    tty_col = 0;
+    tty_lines[tty_row][0] = 0;
+}
+
+static void tty_putc(char ch, void *user)
+{
+    (void)user;
+    debugf("%c", ch);                    /* también al log USB del SC64 */
+    if (ch == '\r') return;
+    if (ch == '\n') { tty_newline(); return; }
+    if (ch < 32 || ch > 126) ch = '?';
+    if (tty_col >= TTY_COLS) tty_newline();
+    tty_lines[tty_row][tty_col++] = ch;
+    tty_lines[tty_row][tty_col] = 0;
+}
+
+static void tty_clear(void)
+{
+    memset(tty_lines, 0, sizeof(tty_lines));
+    tty_row = tty_col = 0;
+}
+
+/* ---------- Utilidades ---------- */
+
+static void fatal(const char *msg)
+{
+    console_clear();
+    printf("PSX64 - ERROR\n\n%s\n", msg);
+    console_render();
+    for (;;) {}
+}
+
+static uint8_t *load_file(const char *path, uint32_t *out_size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0) { fclose(f); return NULL; }
+    uint8_t *buf = malloc((size_t)n);
+    if (buf && fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); buf = NULL; }
+    fclose(f);
+    *out_size = (uint32_t)n;
+    return buf;
+}
+
+static const char *bios_paths[] = {
+    "sd:/psx/bios.bin",
+    "sd:/psx/scph1001.bin",
+    "sd:/psx/scph5501.bin",
+    "sd:/psx/scph7001.bin",
+    "sd:/psx/scph5502.bin",
+    "sd:/psx/scph1002.bin",
+};
+
+static psx_bus_t bus;
+static psx_cpu_t cpu;
+
+static void draw(bool paused, uint32_t speed_pct)
+{
+    console_clear();
+    printf("PSX64 etapa 1 %s\n", paused ? "[PAUSA]" : "");
+    printf("PC %08X  instr %lluK\n", (unsigned)cpu.pc,
+           (unsigned long long)(cpu.instr_count / 1000));
+    printf("vel %lu%%  GP0 %lu  GTE %lu\n",
+           (unsigned long)speed_pct, (unsigned long)gpu_stub_gp0_count(),
+           (unsigned long)cpu.gte_warned);
+    printf("--------------------------------------\n");
+    for (int i = 1; i <= TTY_LINES; i++)
+        printf("%s\n", tty_lines[(tty_row + i) % TTY_LINES]);
+    console_render();
+}
+
+int main(void)
+{
+    debug_init_isviewer();
+    debug_init_usblog();
+
+    console_init();
+    console_set_render_mode(RENDER_MANUAL);
+    joypad_init();
+
+    printf("PSX64 - iniciando...\n");
+    console_render();
+
+    if (!debug_init_sdfs("sd:/", -1))
+        fatal("No se pudo montar la microSD.\nUsa un SummerCart64 con la SD\nen FAT32 o exFAT.");
+
+    if (!psx_bus_init(&bus))
+        fatal("Sin memoria. Hace falta el\nExpansion Pak (8 MB).");
+
+    uint32_t bios_size = 0;
+    uint8_t *bios = NULL;
+    for (size_t i = 0; i < sizeof(bios_paths) / sizeof(bios_paths[0]) && !bios; i++)
+        bios = load_file(bios_paths[i], &bios_size);
+    if (!bios)
+        fatal("No encontre la BIOS.\nCopia tu BIOS a sd:/psx/bios.bin");
+    if (!psx_bus_load_bios(&bus, bios, bios_size))
+        fatal("La BIOS debe medir 512 KB\n(524288 bytes).");
+    free(bios);
+
+    psx_cpu_init(&cpu, &bus);
+    cpu.tty = tty_putc;
+
+    uint32_t exe_size = 0;
+    uint8_t *exe = load_file("sd:/psx/test.exe", &exe_size);
+    if (exe) {
+        cpu.sideload_exe = exe;
+        cpu.sideload_size = exe_size;
+    }
+
+    tty_clear();
+    bool paused = false;
+    uint32_t speed_pct = 0;
+
+    for (;;) {
+        joypad_poll();
+        joypad_buttons_t btn = joypad_get_buttons_pressed(JOYPAD_PORT_1);
+        if (btn.start) {
+            psx_bus_reset(&bus);
+            psx_cpu_reset(&cpu);
+            tty_clear();
+        }
+        if (btn.z) paused = !paused;
+
+        if (!paused) {
+            uint32_t t0 = get_ticks_us();
+            psx_cpu_run(&cpu, CYCLES_PER_SLICE);
+            uint32_t dt = get_ticks_us() - t0;
+            if (dt) {
+                /* tiempo real que tomarían esos ciclos en una PS1 */
+                uint64_t real_us = (uint64_t)CYCLES_PER_SLICE * 1000000u / PSX_CPU_HZ;
+                speed_pct = (uint32_t)(real_us * 100u / dt);
+            }
+        }
+        draw(paused, speed_pct);
+    }
+}

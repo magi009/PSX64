@@ -1,0 +1,8 @@
+build/
+*.z64
+*.elf
+psx_host
+cpu_tests
+*.bin
+*.BIN
+*.exe
