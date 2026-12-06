@@ -15,7 +15,9 @@
 #include "gpu_rdp.h"
 #include <string.h>
 
-static surface_t target;
+static surface_t target;       /* 1024x512: lo que se muestra / textura */
+static surface_t draw_target;  /* misma memoria, 1023 de ancho: el RDP no
+                                  admite destinos de 1024 con recorte automático */
 static bool attached;
 static int cur_mode = -1;
 static int sc_x0 = -1, sc_y0, sc_x1, sc_y1;
@@ -23,7 +25,7 @@ static int sc_x0 = -1, sc_y0, sc_x1, sc_y1;
 static void ensure_attached(void)
 {
     if (!attached) {
-        rdpq_attach(&target, NULL);
+        rdpq_attach(&draw_target, NULL);
         attached = true;
         cur_mode = -1;
         sc_x0 = -1;
@@ -32,6 +34,10 @@ static void ensure_attached(void)
 
 static void set_scissor(int x0, int y0, int x1, int y1)
 {
+    if (x1 > VRAM_W - 1) x1 = VRAM_W - 1;
+    if (y1 > VRAM_H) y1 = VRAM_H;
+    if (x0 > x1) x0 = x1;
+    if (y0 > y1) y0 = y1;
     if (x0 == sc_x0 && y0 == sc_y0 && x1 == sc_x1 && y1 == sc_y1) return;
     rdpq_set_scissor(x0, y0, x1, y1);
     sc_x0 = x0; sc_y0 = y0; sc_x1 = x1; sc_y1 = y1;
@@ -99,6 +105,7 @@ static bool prdp_rect(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t 
 
 static bool prdp_fill(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b)
 {
+    if (x + w > VRAM_W - 1) return false;   /* toca la columna 1023: por software */
     ensure_attached();
     rdpq_set_mode_fill(RGBA32(r, g, b, 0));   /* alfa 0: bit de máscara limpio */
     cur_mode = -1;
@@ -125,6 +132,7 @@ bool gpu_rdp_init(void)
     if (!buf) return false;
     memset(buf, 0, VRAM_W * VRAM_H * 2);
     target = surface_make(buf, FMT_RGBA16, VRAM_W, VRAM_H, VRAM_W * 2);
+    draw_target = surface_make(buf, FMT_RGBA16, VRAM_W - 1, VRAM_H, VRAM_W * 2);
     ops.target = (uint16_t *)buf;
     return true;
 }
