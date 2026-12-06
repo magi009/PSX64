@@ -793,7 +793,7 @@ static void execute(void)
     }
 }
 
-void gpu_gp0(uint32_t v)
+static void gpu_gp0_body(uint32_t v)
 {
     g.gp0_count++;
 
@@ -930,4 +930,17 @@ static inline void hw_draw_state(gpu_hw_draw_t *d, bool semi, int semi_mode)
     d->semi_mode = semi_mode;
     d->da_x1 = g.da_x1; d->da_y1 = g.da_y1;
     d->da_x2 = g.da_x2; d->da_y2 = g.da_y2;
+}
+
+/* Perfil: ciclos de CPU de la N64 gastados en comandos GP0 */
+uint32_t gpu_prof_ticks;
+void gpu_gp0(uint32_t v)
+{
+#ifdef N64
+    uint32_t t0 = C0_COUNT();
+    gpu_gp0_body(v);
+    gpu_prof_ticks += C0_COUNT() - t0;
+#else
+    gpu_gp0_body(v);
+#endif
 }

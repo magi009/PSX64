@@ -83,6 +83,7 @@ uint32_t  gpu_hw_tex_count(void);
 void      gpu_set_hw(const gpu_hw_ops_t *ops);   /* NULL = sólo software */
 uint16_t *gpu_hw_target(void);                   /* NULL si no hay backend */
 void      gpu_hw_sync(void);
+extern uint32_t gpu_prof_ticks;   /* N64: ciclos de contador dentro de gpu_gp0 */
 
 static inline uint16_t gpu_ps1_to_n64(uint16_t c)
 {

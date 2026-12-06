@@ -32,7 +32,8 @@
 #define CYCLES_PER_SLICE 100000u
 #define SCREEN_W 320
 #define SCREEN_H 240
-#define MIN_FRAME_MS 40          /* hasta 25 imágenes por segundo */
+#define MIN_FRAME_VI 2           /* hasta 30 imágenes por segundo */
+#define VI_US 16683              /* un refresco de 59,94 Hz */
 
 /* ---------- Texto de la BIOS (TTY) ---------- */
 #define TTY_COLS  38
@@ -284,6 +285,14 @@ static void blit_psx(surface_t *fb)
     }
 }
 
+/* Tiempo real contado en refrescos de vídeo: sigue siendo exacto aunque el
+ * overclock de la Analogue 3D acelere el contador del CPU */
+static volatile uint32_t vi_count;
+static void on_vi(void) { vi_count++; }
+
+/* Reparto del tiempo (%): CPU PS1, GPU PS1 (comandos), vídeo (presentar) */
+static uint32_t prof_cpu, prof_gpu, prof_vid;
+
 static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
 {
     if (overlay == 0) return;
@@ -300,6 +309,10 @@ static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
              (unsigned long)speed_pct, disc ? "CD " : "SIN CD ",
              (unsigned long)cdrom_sectors_read(), paused ? " PAUSA" : "");
     graphics_draw_text(fb, 2, 1, line);
+    graphics_draw_box(fb, 0, 10, SCREEN_W, 10, graphics_make_color(0, 0, 0, 255));
+    snprintf(line, sizeof(line), "CPU %lu%% GPU %lu%% VIDEO %lu%%",
+             (unsigned long)prof_cpu, (unsigned long)prof_gpu, (unsigned long)prof_vid);
+    graphics_draw_text(fb, 2, 11, line);
     if (overlay == 2) {
         graphics_draw_box(fb, 0, SCREEN_H - 8 * TTY_LINES - 2, SCREEN_W, 8 * TTY_LINES + 2,
                           graphics_make_color(0, 0, 0, 255));
@@ -314,6 +327,7 @@ int main(void)
     debug_init_isviewer();
     debug_init_usblog();
     display_init(RESOLUTION_320x240, DEPTH_16_BPP, 3, GAMMA_NONE, FILTERS_RESAMPLE);
+    register_VI_handler(on_vi);
     rdpq_init();
     joypad_init();
 
@@ -354,7 +368,8 @@ int main(void)
     uint32_t speed_pct = 0;
     uint64_t emu_us = 0;
     uint32_t last_frame = 0;
-    uint64_t last_present = 0, last_speed = 0;
+    uint32_t last_present = 0, last_speed = 0;
+    uint32_t acc_run = 0, acc_vid = 0, acc_gpu0 = 0;
 
     for (;;) {
         joypad_poll();
@@ -381,23 +396,36 @@ int main(void)
         }
         sio_set_pad(0, true, combo ? 0 : map_pad(hold, joypad_get_inputs(JOYPAD_PORT_1)));
 
+        uint32_t t_run0 = C0_COUNT();
         if (!paused) {
             if (dr && use_dr) dr_run(dr, CYCLES_PER_SLICE);
             else psx_cpu_run(&cpu, CYCLES_PER_SLICE);
             emu_us += (uint64_t)CYCLES_PER_SLICE * 1000000u / PSX_CPU_HZ;
         }
+        acc_run += C0_COUNT() - t_run0;
 
-        uint64_t now = get_ticks_ms();
+        uint32_t now = vi_count;
         /* velocidad real: tiempo PS1 emulado / tiempo real (incluye dibujar) */
-        if (now - last_speed >= 500) {
-            speed_pct = (uint32_t)(emu_us / 10u / (now - last_speed));
+        if (now - last_speed >= 30) {
+            speed_pct = (uint32_t)(emu_us * 100u / ((uint64_t)(now - last_speed) * VI_US));
             emu_us = 0;
             last_speed = now;
+            uint32_t gpu = gpu_prof_ticks - acc_gpu0;
+            acc_gpu0 = gpu_prof_ticks;
+            uint32_t total = acc_run + acc_vid;
+            if (total) {
+                if (gpu > acc_run) gpu = acc_run;
+                prof_cpu = (uint32_t)((uint64_t)(acc_run - gpu) * 100u / total);
+                prof_gpu = (uint32_t)((uint64_t)gpu * 100u / total);
+                prof_vid = (uint32_t)((uint64_t)acc_vid * 100u / total);
+            }
+            acc_run = acc_vid = 0;
         }
 
         /* Mostrar una imagen nueva cuando la PS1 termina un cuadro */
         uint32_t frame = gpu_frame_count();
-        if ((frame != last_frame || paused) && now - last_present >= MIN_FRAME_MS) {
+        if ((frame != last_frame || paused) && now - last_present >= MIN_FRAME_VI) {
+            uint32_t t_vid0 = C0_COUNT();
             surface_t *fb = display_try_get();
             if (fb) {
                 gpu_display_t d;
@@ -409,6 +437,7 @@ int main(void)
                 last_frame = frame;
                 last_present = now;
             }
+            acc_vid += C0_COUNT() - t_vid0;
         }
     }
 }
