@@ -80,6 +80,16 @@ jobs:
           mkdir paquete
           copy dist\puente_pc.exe paquete\
           copy tools\puente_pc.py paquete\
+          copy tools\sc64_drivers.bat paquete\
+      - name: Comprobar la sintaxis de PowerShell de sc64_drivers.bat
+        shell: powershell
+        run: |
+          $t = (Get-Content -LiteralPath tools\sc64_drivers.bat -Raw -Encoding UTF8) -split ('#'+'#POWERSHELL'+'#'+'#')
+          if ($t.Count -lt 2) { throw 'No se encontro el bloque de PowerShell' }
+          $err = $null
+          [System.Management.Automation.Language.Parser]::ParseInput($t[-1], [ref]$null, [ref]$err) | Out-Null
+          if ($err) { $err | ForEach-Object { Write-Host $_ }; throw 'Errores de sintaxis' }
+          Write-Host 'Sintaxis OK'
       - uses: actions/upload-artifact@v4
         with:
           name: puente_pc
