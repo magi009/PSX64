@@ -87,7 +87,9 @@ uint32_t  gpu_hw_tex_count(void);
 void      gpu_set_hw(const gpu_hw_ops_t *ops);   /* NULL = sólo software */
 uint16_t *gpu_hw_target(void);                   /* NULL si no hay backend */
 void      gpu_hw_sync(void);
-extern uint32_t gpu_prof_ticks;   /* N64: ciclos de contador dentro de gpu_gp0 */
+extern uint32_t gpu_prof_ticks;
+/* esperas al hardware (ciclos y veces), bloques convertidos, páginas expulsadas e invalidadas */
+extern uint32_t gpu_prof_sync_ticks, gpu_prof_syncs, gpu_prof_conv, gpu_prof_evict, gpu_prof_inval;   /* N64: ciclos de contador dentro de gpu_gp0 */
 
 static inline uint16_t gpu_ps1_to_n64(uint16_t c)
 {

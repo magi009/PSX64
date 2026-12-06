@@ -20,9 +20,23 @@ static bool hw_dirty;            /* el hardware puede tener trabajo pendiente */
 static uint32_t hw_prims;
 static void tc_clear(void);
 
+uint32_t gpu_prof_sync_ticks, gpu_prof_syncs, gpu_prof_conv, gpu_prof_evict, gpu_prof_inval;
+#ifdef N64
+#include <libdragon.h>
+#endif
 void gpu_hw_sync(void)
 {
-    if (hw && hw_dirty) { if (hw->sync) hw->sync(); hw_dirty = false; }
+    if (hw && hw_dirty) {
+#ifdef N64
+        uint32_t t0 = C0_COUNT();
+#endif
+        if (hw->sync) hw->sync();
+        hw_dirty = false;
+        gpu_prof_syncs++;
+#ifdef N64
+        gpu_prof_sync_ticks += C0_COUNT() - t0;
+#endif
+    }
 }
 
 uint16_t *gpu_hw_target(void) { return tgt; }
@@ -278,7 +292,7 @@ static void tc_invalidate(int x, int y, int w, int h)
         bool hit = overlap1(e->t.tpx, pw, x, w, VRAM_W) && overlap1(e->t.tpy, 256, y, h, VRAM_H);
         if (!hit && e->t.depth < 2)
             hit = overlap1(e->t.clx, e->t.depth ? 256 : 16, x, w, VRAM_W) && overlap1(e->t.cly, 1, y, h, VRAM_H);
-        if (hit) { e->used = false; e->valid = 0; }
+        if (hit) { e->used = false; e->valid = 0; gpu_prof_inval++; }
     }
 }
 
@@ -309,7 +323,7 @@ static tc_entry_t *tc_find(const texinfo_t *t, int variant)
     if (!victim || !victim->texels) { gpu_tex_stat[GPU_TEX_NOMEM]++; return NULL; }
     /* el RDP lee las texturas de la RAM más tarde: antes de reutilizar una
      * página en uso hay que esperar a que termine lo ya encargado */
-    if (victim->used) gpu_hw_sync();
+    if (victim->used) { gpu_hw_sync(); gpu_prof_evict++; }
     victim->used = true;
     victim->key = key;
     victim->tw = tw;
@@ -323,6 +337,7 @@ static tc_entry_t *tc_find(const texinfo_t *t, int variant)
 
 static void tc_convert_block(tc_entry_t *e, int bx, int by)
 {
+    gpu_prof_conv++;
     for (int j = 0; j < 32; j++) {
         int v = by * 32 + j;
         uint16_t *row = &e->texels[v * 256 + bx * 32];

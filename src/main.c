@@ -293,6 +293,7 @@ static void on_vi(void) { vi_count++; }
 /* Reparto del tiempo (%): CPU PS1, GPU PS1 (comandos), vídeo (presentar) */
 static uint32_t prof_cpu, prof_gpu, prof_vid;
 static int tex_pages, heap_free_kb;
+static uint32_t prof_sync, win_syncs, win_conv, win_evict, win_inval;
 static uint32_t tex_win[GPU_TEX_STATS];   /* por intervalo de medida */
 
 static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
@@ -321,6 +322,11 @@ static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
              (unsigned long)tex_win[GPU_TEX_MASK], (unsigned long)tex_win[GPU_TEX_BIG],
              (unsigned long)tex_win[GPU_TEX_RANGE]);
     graphics_draw_text(fb, 2, 21, line);
+    graphics_draw_box(fb, 0, 30, SCREEN_W, 10, graphics_make_color(0, 0, 0, 255));
+    snprintf(line, sizeof(line), "ESPERA %lu%% x%lu CONV %lu EXP %lu INV %lu",
+             (unsigned long)prof_sync, (unsigned long)win_syncs, (unsigned long)win_conv,
+             (unsigned long)win_evict, (unsigned long)win_inval);
+    graphics_draw_text(fb, 2, 31, line);
     if (overlay == 2) {
         graphics_draw_box(fb, 0, SCREEN_H - 8 * TTY_LINES - 2, SCREEN_W, 8 * TTY_LINES + 2,
                           graphics_make_color(0, 0, 0, 255));
@@ -438,6 +444,15 @@ int main(void)
                 prof_cpu = (uint32_t)((uint64_t)(acc_run - gpu) * 100u / total);
                 prof_gpu = (uint32_t)((uint64_t)gpu * 100u / total);
                 prof_vid = (uint32_t)((uint64_t)acc_vid * 100u / total);
+            }
+            {
+                static uint32_t p_st, p_s, p_c, p_e, p_i;
+                uint32_t st = gpu_prof_sync_ticks - p_st; p_st = gpu_prof_sync_ticks;
+                prof_sync = total ? (uint32_t)((uint64_t)st * 100u / total) : 0;
+                win_syncs = gpu_prof_syncs - p_s; p_s = gpu_prof_syncs;
+                win_conv = gpu_prof_conv - p_c; p_c = gpu_prof_conv;
+                win_evict = gpu_prof_evict - p_e; p_e = gpu_prof_evict;
+                win_inval = gpu_prof_inval - p_i; p_i = gpu_prof_inval;
             }
             acc_run = acc_vid = 0;
             static uint32_t tex_prev[GPU_TEX_STATS];
