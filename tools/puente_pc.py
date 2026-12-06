@@ -209,8 +209,19 @@ def main():
     else:
         sc, dev = find_port()
         if not sc:
-            print("No encontré el SummerCart64. Revisa el cable USB (que sea de datos)")
-            print("y prueba con --listar para ver los puertos.")
+            print("No encontré el SummerCart64.\n")
+            ports = list(serial.tools.list_ports.comports())
+            if not ports:
+                print("Windows no ve NINGÚN puerto serie (COM). Revisa:")
+                print("  1. Que el cable USB sea de datos (muchos sólo cargan).")
+                print("  2. El Administrador de dispositivos: con el SummerCart64")
+                print("     conectado debe salir en 'Puertos (COM y LPT)'. Si sale con")
+                print("     un aviso amarillo, falta el driver FTDI (VCP).")
+            else:
+                print("Puertos que ve Windows:")
+                for p in ports:
+                    print(f"  {p.device}: {p.description}  VID={p.vid} PID={p.pid} SN={p.serial_number}")
+                print("\nSi alguno es el SummerCart64, pruébalo con: puente_pc --puerto COMx")
             return
     ok, ver = sc.call(b"V")
     if ok and len(ver) >= 8:
@@ -286,4 +297,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        # al abrirlo con doble clic, que la ventana no se cierre sin leer el mensaje
+        if getattr(sys, "frozen", False):
+            input("\nPulsa Enter para cerrar...")
