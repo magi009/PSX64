@@ -77,9 +77,10 @@ jobs:
         run: |
           pip install pyserial pyinstaller
           pyinstaller --onefile --console --name puente_pc tools/puente_pc.py
+          mkdir paquete
+          copy dist\puente_pc.exe paquete\
+          copy tools\puente_pc.py paquete\
       - uses: actions/upload-artifact@v4
         with:
           name: puente_pc
-          path: |
-            dist/puente_pc.exe
-            tools/puente_pc.py
+          path: paquete/
