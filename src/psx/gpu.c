@@ -242,7 +242,7 @@ static void texinfo_from_page(texinfo_t *t, uint32_t page, uint32_t clut)
 
 typedef struct {
     bool used;
-    uint32_t key, lru;
+    uint32_t key, lru, tw;
     uint64_t valid;          /* bloques de 32x32 ya convertidos */
     texinfo_t t;
     int variant;
@@ -284,23 +284,34 @@ static void tc_invalidate(int x, int y, int w, int h)
 
 static tc_entry_t *tc_find(const texinfo_t *t, int variant)
 {
+    /* la ventana de textura se aplica al convertir: forma parte de la clave */
+    uint32_t tw = (uint32_t)g.tw_mx | ((uint32_t)g.tw_my << 5) | ((uint32_t)g.tw_ox << 10) | ((uint32_t)g.tw_oy << 15);
     uint32_t key = (uint32_t)t->depth | ((uint32_t)(t->tpx >> 6) << 2) | ((uint32_t)(t->tpy >> 8) << 6)
                  | ((uint32_t)variant << 7);
     if (t->depth < 2) key |= ((uint32_t)(t->clx >> 4) << 9) | ((uint32_t)t->cly << 15);
     tc_entry_t *victim = NULL;
     for (int i = 0; i < TC_ENTRIES; i++) {
         tc_entry_t *e = &tc[i];
-        if (e->used && e->key == key) { e->lru = ++tc_tick; return e; }
+        if (e->used && e->key == key && e->tw == tw) { e->lru = ++tc_tick; return e; }
         if (!victim || (!e->used && victim->used) || (e->used == victim->used && e->lru < victim->lru))
             victim = e;
     }
     if (!victim->texels) {
-        if (tc_nomem) return NULL;
-        victim->texels = malloc(256 * 256 * 2);
-        if (!victim->texels) { tc_nomem = true; return NULL; }
+        /* sin memoria para esta entrada: reutilizar la más antigua que sí tenga */
+        tc_entry_t *alt = NULL;
+        for (int i = 0; i < TC_ENTRIES; i++)
+            if (tc[i].texels && (!alt || tc[i].lru < alt->lru)) alt = &tc[i];
+        if (!alt && !tc_nomem) {
+            victim->texels = malloc(256 * 256 * 2);
+            if (!victim->texels) tc_nomem = true;
+            else alt = victim;
+        }
+        if (!alt) { gpu_tex_stat[GPU_TEX_NOMEM]++; return NULL; }
+        victim = alt;
     }
     victim->used = true;
     victim->key = key;
+    victim->tw = tw;
     victim->lru = ++tc_tick;
     victim->valid = 0;
     victim->t = *t;
@@ -340,9 +351,27 @@ static bool tc_get(const texinfo_t *t, int variant, int u0, int v0, int u1, int 
     return true;
 }
 
+/* Estadística de primitivas con textura: ver gpu.h */
+uint32_t gpu_tex_stat[GPU_TEX_STATS];
+
+/* Reservar la caché de antemano (antes que el recompilador se quede la memoria) */
+int gpu_tex_cache_init(void)
+{
+    int n = 0;
+    for (int i = 0; i < TC_ENTRIES; i++) {
+        if (!tc[i].texels) tc[i].texels = malloc(256 * 256 * 2);
+        if (tc[i].texels) n++;
+    }
+    return n;
+}
+
 static inline bool hw_tex_ok(void)
 {
-    return hw && !g.mask_check && !g.mask_set && !g.tw_mx && !g.tw_my;
+    /* el bit de máscara al escribir (E6.0) se ignora en el hardware; si hay que
+     * respetar la máscara existente (E6.1), por software */
+    if (!hw) return false;
+    if (g.mask_check) { gpu_tex_stat[GPU_TEX_MASK]++; return false; }
+    return true;
 }
 
 /* ---------------------------------------------------------------- */
@@ -422,12 +451,13 @@ static void draw_tri(const vtx_t *a, const vtx_t *b, const vtx_t *c, const prim_
             { b->x, b->y, (uint8_t)b->r, (uint8_t)b->g, (uint8_t)b->b, b->u, b->v },
             { c->x, c->y, (uint8_t)c->r, (uint8_t)c->g, (uint8_t)c->b, c->u, c->v },
         };
-        gpu_hw_tex_t tx;
+        gpu_hw_tex_t tx = { 0 };
         gpu_hw_draw_t d;
         if (!p->semi) {
             hw_draw_state(&d, false, 0);
             if (tc_get(&p->tex, 0, umin, vmin, umax, vmax, &tx) &&
-                hw->tex_triangle(hv, p->shaded, p->raw, &tx, &d)) { hw_used(); hw_tex_prims++; return; }
+                hw->tex_triangle(hv, p->shaded, p->raw, &tx, &d)) { hw_used(); hw_tex_prims++; gpu_tex_stat[GPU_TEX_HW]++; return; }
+            if (tx.texels) gpu_tex_stat[GPU_TEX_BIG]++;
         } else {
             hw_draw_state(&d, false, 0);
             if (tc_get(&p->tex, 1, umin, vmin, umax, vmax, &tx) &&
@@ -435,9 +465,10 @@ static void draw_tri(const vtx_t *a, const vtx_t *b, const vtx_t *c, const prim_
                 hw_draw_state(&d, true, p->semi_mode);
                 if (tc_get(&p->tex, 2, umin, vmin, umax, vmax, &tx))
                     hw->tex_triangle(hv, p->shaded, p->raw, &tx, &d);
-                hw_used(); hw_tex_prims++;
+                hw_used(); hw_tex_prims++; gpu_tex_stat[GPU_TEX_HW]++;
                 return;
             }
+            if (tx.texels) gpu_tex_stat[GPU_TEX_BIG]++;
         }
     }
     gpu_hw_sync();
@@ -596,8 +627,9 @@ static void cmd_rect(void)
         hw_draw_state(&d, semi, semi_mode);
         if (hw->rect(x0, y0, w, h, (uint8_t)r, (uint8_t)gg, (uint8_t)bb, &d)) { hw_used(); g.prims++; return; }
     }
-    if (textured && hw_tex_ok() && hw->tex_rect && w > 0 && h > 0 && u0 + w <= 256 && v0 + h <= 256) {
-        gpu_hw_tex_t tx;
+    if (textured && hw && (u0 + w > 256 || v0 + h > 256)) gpu_tex_stat[GPU_TEX_RANGE]++;
+    else if (textured && hw_tex_ok() && hw->tex_rect && w > 0 && h > 0) {
+        gpu_hw_tex_t tx = { 0 };
         gpu_hw_draw_t d;
         hw_draw_state(&d, false, 0);
         if (tc_get(&t, semi ? 1 : 0, u0, v0, u0 + w - 1, v0 + h - 1, &tx) &&
@@ -607,9 +639,10 @@ static void cmd_rect(void)
                 if (tc_get(&t, 2, u0, v0, u0 + w - 1, v0 + h - 1, &tx))
                     hw->tex_rect(x0, y0, w, h, u0, v0, (uint8_t)r, (uint8_t)gg, (uint8_t)bb, raw, &tx, &d);
             }
-            hw_used(); hw_tex_prims++; g.prims++;
+            hw_used(); hw_tex_prims++; g.prims++; gpu_tex_stat[GPU_TEX_HW]++;
             return;
         }
+        if (tx.texels) gpu_tex_stat[GPU_TEX_BIG]++;
     }
     gpu_hw_sync();
 

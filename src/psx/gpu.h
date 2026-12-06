@@ -77,6 +77,10 @@ typedef struct {
                      bool raw, const gpu_hw_tex_t *t, const gpu_hw_draw_t *d);
 } gpu_hw_ops_t;
 
+/* Primitivas con textura: dibujadas por hardware y motivos para ir por software */
+enum { GPU_TEX_HW, GPU_TEX_NOMEM, GPU_TEX_MASK, GPU_TEX_BIG, GPU_TEX_RANGE, GPU_TEX_STATS };
+extern uint32_t gpu_tex_stat[GPU_TEX_STATS];
+int gpu_tex_cache_init(void);   /* reserva la caché; devuelve cuántas páginas caben */
 /* Estadística: primitivas con textura dibujadas por el hardware */
 uint32_t  gpu_hw_tex_count(void);
 

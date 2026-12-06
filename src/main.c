@@ -292,6 +292,8 @@ static void on_vi(void) { vi_count++; }
 
 /* Reparto del tiempo (%): CPU PS1, GPU PS1 (comandos), vídeo (presentar) */
 static uint32_t prof_cpu, prof_gpu, prof_vid;
+static int tex_pages;
+static uint32_t tex_win[GPU_TEX_STATS];   /* por intervalo de medida */
 
 static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
 {
@@ -313,6 +315,12 @@ static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
     snprintf(line, sizeof(line), "CPU %lu%% GPU %lu%% VIDEO %lu%%",
              (unsigned long)prof_cpu, (unsigned long)prof_gpu, (unsigned long)prof_vid);
     graphics_draw_text(fb, 2, 11, line);
+    graphics_draw_box(fb, 0, 20, SCREEN_W, 10, graphics_make_color(0, 0, 0, 255));
+    snprintf(line, sizeof(line), "TEX%d HW%lu MEM%lu MASK%lu BIG%lu FUERA%lu", tex_pages,
+             (unsigned long)tex_win[GPU_TEX_HW], (unsigned long)tex_win[GPU_TEX_NOMEM],
+             (unsigned long)tex_win[GPU_TEX_MASK], (unsigned long)tex_win[GPU_TEX_BIG],
+             (unsigned long)tex_win[GPU_TEX_RANGE]);
+    graphics_draw_text(fb, 2, 21, line);
     if (overlay == 2) {
         graphics_draw_box(fb, 0, SCREEN_H - 8 * TTY_LINES - 2, SCREEN_W, 8 * TTY_LINES + 2,
                           graphics_make_color(0, 0, 0, 255));
@@ -349,6 +357,7 @@ int main(void)
 
     /* el RDP primero: si falta memoria, el recompilador cae al intérprete */
     rdp_ok = gpu_rdp_init();
+    if (rdp_ok) tex_pages = gpu_tex_cache_init();
     if (rdp_ok) gpu_set_hw(gpu_rdp_ops());
 
     dr = malloc(sizeof(dr_t));
@@ -420,6 +429,8 @@ int main(void)
                 prof_vid = (uint32_t)((uint64_t)acc_vid * 100u / total);
             }
             acc_run = acc_vid = 0;
+            static uint32_t tex_prev[GPU_TEX_STATS];
+            for (int k = 0; k < GPU_TEX_STATS; k++) { tex_win[k] = gpu_tex_stat[k] - tex_prev[k]; tex_prev[k] = gpu_tex_stat[k]; }
         }
 
         /* Mostrar una imagen nueva cuando la PS1 termina un cuadro */
