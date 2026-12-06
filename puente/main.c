@@ -9,8 +9,8 @@
  * Memoria del SummerCart (desplazamiento desde el inicio de la SDRAM):
  *   0x01000000  cabecera: 'PSXB', número de imagen, ancho, alto
  *   0x01001000  casilla 0 de imagen   (cada casilla: 256 KB)
- *   ...         casillas 1..3
- * La imagen número n está en la casilla n % 4. El PC sólo reescribe una
+ *   ...         casillas 1..5
+ * La imagen número n está en la casilla n % 6. El PC sólo reescribe una
  * casilla cuando la consola ya confirmó haber mostrado esa imagen (o una
  * posterior), así nunca se lee una imagen a medio escribir.
  *
@@ -32,7 +32,7 @@
 #define SC64_SDRAM   0x10000000u          /* dirección PI del inicio de la SDRAM */
 #define HDR_ADDR     (SC64_SDRAM + 0x01000000u)
 #define SLOT_ADDR(i) (SC64_SDRAM + 0x01001000u + (uint32_t)(i) * 0x40000u)
-#define NSLOTS 4
+#define NSLOTS 6
 #define MAGIC  0x50535842u                 /* 'PSXB' */
 
 #define PI_DOM1_LAT ((volatile uint32_t *)0xA4600014)
@@ -43,8 +43,11 @@
 static volatile uint32_t vi_count;
 static void on_vi(void) { vi_count++; }
 
+static uint32_t usb_us;   /* lo que tardó el último aviso al PC */
+
 static void send_status(uint32_t shown, uint32_t fps)
 {
+    uint64_t t0 = get_ticks_us();
     joypad_inputs_t in = joypad_get_inputs(JOYPAD_PORT_1);
     joypad_buttons_t b = joypad_get_buttons(JOYPAD_PORT_1);
     uint32_t msg[4];
@@ -53,6 +56,19 @@ static void send_status(uint32_t shown, uint32_t fps)
     msg[2] = ((uint32_t)(uint8_t)in.stick_x << 8) | (uint8_t)in.stick_y;
     msg[3] = fps;
     usb_write(DATATYPE_RAWBINARY, msg, sizeof(msg));   /* la N64 ya es big-endian */
+    usb_us = (uint32_t)(get_ticks_us() - t0);
+}
+
+/* ¿Cambió el mando desde el último aviso? */
+static bool pad_changed(void)
+{
+    static uint16_t last_raw;
+    static int8_t last_x, last_y;
+    joypad_inputs_t in = joypad_get_inputs(JOYPAD_PORT_1);
+    joypad_buttons_t b = joypad_get_buttons(JOYPAD_PORT_1);
+    bool ch = b.raw != last_raw || in.stick_x != last_x || in.stick_y != last_y;
+    last_raw = b.raw; last_x = in.stick_x; last_y = in.stick_y;
+    return ch;
 }
 
 static void waiting_screen(const char *line2, uint32_t polls)
@@ -110,14 +126,16 @@ int main(void)
                 char l[80];
                 graphics_set_color(0xFFFFFFFF, 0);
                 graphics_draw_box(fb, 0, 0, W, 10, graphics_make_color(0, 0, 0, 255));
-                snprintf(l, sizeof(l), "PUENTE %lu img/s  bus %lu us  #%lu%s",
-                         (unsigned long)fps, (unsigned long)dma_us, (unsigned long)seq,
-                         usb_ok ? "" : "  SIN USB");
+                snprintf(l, sizeof(l), "PUENTE %lu img/s bus %lu usb %lu #%lu%s",
+                         (unsigned long)fps, (unsigned long)dma_us, (unsigned long)usb_us,
+                         (unsigned long)seq, usb_ok ? "" : " SIN USB");
                 graphics_draw_text(fb, 2, 1, l);
             }
             display_show(fb);
             fps_count++;
-            if (usb_ok) { send_status(shown, fps); last_status_vi = vi_count; }
+            /* aviso al PC: si cambió el mando o cada 2 imágenes (el PC necesita saber
+             * qué casillas puede reutilizar; tiene 6) */
+            if (usb_ok && (pad_changed() || (seq & 1) == 0)) { send_status(shown, fps); last_status_vi = vi_count; }
         } else {
             if (streaming && vi_count - last_frame_vi > 120) streaming = false;   /* 2 s sin imágenes */
             if (!streaming && (polls & 0x3FF) == 0)
