@@ -38,10 +38,18 @@ jobs:
       - name: Compilar bridge_test.z64 (prueba del cartucho puente)
         run: make -C bridge_test -j"$(nproc)"
 
+      - name: Compilar puente.z64 (la consola como pantalla del PC)
+        run: make -C puente -j"$(nproc)"
+
       - uses: actions/upload-artifact@v4
         with:
           name: psx64
           path: psx64.z64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: puente_consola
+          path: puente/puente.z64
 
       - name: Disco de prueba (hola.exe dentro de una imagen de CD)
         run: |
@@ -57,3 +65,21 @@ jobs:
         with:
           name: bridge_test
           path: bridge_test/bridge_test.z64
+
+  puente_pc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Crear puente_pc.exe
+        run: |
+          pip install pyserial pyinstaller
+          pyinstaller --onefile --console --name puente_pc tools/puente_pc.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: puente_pc
+          path: |
+            dist/puente_pc.exe
+            tools/puente_pc.py

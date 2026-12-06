@@ -131,3 +131,20 @@ incluida la búsqueda de instrucciones— no necesitan byteswap.
 6. Controles (mando N64 → mando PS1) y tarjetas de memoria
 7. SPU (sonido)
 8. Recompilador dinámico MIPS→MIPS para ganar velocidad
+
+## Puente con el PC (velocidad completa)
+
+La consola hace de pantalla y mando; el PC hace el trabajo pesado y le manda
+cada imagen por el USB del SummerCart64.
+
+Fase actual: **prueba de velocidad** con una animación de prueba.
+
+1. Copia `puente.z64` (artefacto `puente_consola`) a la SD y ábrela en la consola.
+2. Conecta el SummerCart64 al PC con un cable USB **de datos**.
+3. En el PC ejecuta `puente_pc.exe` (artefacto `puente_pc`). También funciona
+   `python tools/puente_pc.py` con `pip install pyserial`.
+4. El PC muestra cada segundo las imágenes enviadas, las mostradas por la
+   consola, los MB/s y los botones pulsados en el mando.
+
+Opciones: `--puerto COM5`, `--listar`, `--max` (sin límite de 60 imágenes/s).
+En la consola, L+R+B oculta o muestra la línea de información.

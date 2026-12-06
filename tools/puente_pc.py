@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""
+puente_pc - Lado PC del puente PSX64: manda imágenes a la Analogue 3D por el
+USB del SummerCart64 y recibe de vuelta qué imagen mostró y el mando.
+
+Fase actual: PRUEBA DE VELOCIDAD. Manda una animación de prueba lo más
+rápido que permita la consola y muestra cada segundo:
+  enviadas/s, mostradas/s en la consola, MB/s por USB y botones del mando.
+
+Uso:
+  puente_pc               (busca el SummerCart64 automáticamente)
+  puente_pc --puerto COM5
+  puente_pc --listar      (muestra los puertos serie)
+
+En la consola debe estar cargada la ROM puente.z64.
+"""
+import argparse
+import struct
+import sys
+import threading
+import time
+
+try:
+    import serial
+    import serial.tools.list_ports
+except ImportError:
+    print("Falta pyserial: pip install pyserial")
+    sys.exit(1)
+
+W, H = 320, 240
+FRAME_BYTES = W * H * 2
+HDR = 0x01000000
+SLOT0 = 0x01001000
+SLOT_SIZE = 0x40000
+NSLOTS = 4
+MAGIC = 0x50535842  # 'PSXB'
+
+FTDI_VID = 0x0403
+
+
+class SC64:
+    def __init__(self, port):
+        self.ser = serial.Serial(port, timeout=0.5, write_timeout=5)
+        self._reset()
+        self.lock = threading.Lock()
+        self.responses = []
+        self.resp_cv = threading.Condition()
+        self.on_data = None
+        self.running = True
+        self.reader = threading.Thread(target=self._read_loop, daemon=True)
+        self.reader.start()
+
+    def _reset(self):
+        s = self.ser
+        s.dtr = True
+        t = time.time()
+        while not s.dsr:
+            if time.time() - t > 2:
+                break
+            time.sleep(0.001)
+        s.reset_input_buffer()
+        s.reset_output_buffer()
+        s.dtr = False
+        t = time.time()
+        while s.dsr:
+            if time.time() - t > 2:
+                break
+            time.sleep(0.001)
+
+    def _read_exact(self, n):
+        buf = bytearray()
+        while len(buf) < n and self.running:
+            chunk = self.ser.read(n - len(buf))
+            if chunk:
+                buf += chunk
+        return bytes(buf)
+
+    def _read_loop(self):
+        while self.running:
+            head = self._read_exact(8)
+            if len(head) < 8:
+                continue
+            ident, cid = head[:3], head[3:4]
+            (length,) = struct.unpack(">I", head[4:8])
+            data = self._read_exact(length) if length else b""
+            if ident in (b"RSP", b"ERR"):
+                with self.resp_cv:
+                    self.responses.append((ident == b"RSP", cid, data))
+                    self.resp_cv.notify_all()
+            elif ident == b"PKT" and cid == b"U" and len(data) >= 4:
+                dtype = data[0]
+                size = int.from_bytes(data[1:4], "big")
+                if self.on_data:
+                    self.on_data(dtype, data[4:4 + size])
+
+    def send(self, cid, a0=0, a1=0, data=b""):
+        pkt = b"CMD" + cid + struct.pack(">II", a0, a1)
+        with self.lock:
+            self.ser.write(pkt + data if len(data) < 65536 else pkt)
+            if len(data) >= 65536:
+                self.ser.write(data)
+
+    def call(self, cid, a0=0, a1=0, data=b"", timeout=2.0):
+        self.send(cid, a0, a1, data)
+        t = time.time()
+        with self.resp_cv:
+            while True:
+                for i, (ok, rid, d) in enumerate(self.responses):
+                    if rid == cid:
+                        del self.responses[i]
+                        return ok, d
+                left = timeout - (time.time() - t)
+                if left <= 0:
+                    return None, b""
+                self.resp_cv.wait(left)
+
+    def drop_responses(self):
+        with self.resp_cv:
+            self.responses.clear()
+
+    def close(self):
+        self.running = False
+        try:
+            self.ser.close()
+        except Exception:
+            pass
+
+
+def find_port():
+    cands = []
+    for p in serial.tools.list_ports.comports():
+        desc = f"{p.description} {p.serial_number or ''} {p.product or ''}"
+        if p.vid == FTDI_VID or "SC64" in desc.upper():
+            cands.append(p.device)
+    for dev in cands:
+        try:
+            sc = SC64(dev)
+            ok, d = sc.call(b"v")
+            if ok and d[:4] == b"SCv2":
+                return sc, dev
+            sc.close()
+        except Exception:
+            pass
+    return None, None
+
+
+def rgb5551(r, g, b):
+    return ((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | 1
+
+
+def make_test_frames(n=60):
+    """Animación de prueba: degradado, barra móvil y contador en binario."""
+    rows = []
+    for y in range(H):
+        row = bytearray()
+        for x in range(W):
+            row += struct.pack(">H", rgb5551(x * 255 // W, y * 255 // H, 128))
+        rows.append(bytes(row))
+    white = struct.pack(">H", rgb5551(255, 255, 255)) * 16
+    red = struct.pack(">H", rgb5551(255, 0, 0)) * 8
+    frames = []
+    for f in range(n):
+        bx = (f * W // n) % (W - 16)
+        out = bytearray()
+        for y in range(H):
+            row = bytearray(rows[y])
+            row[bx * 2:(bx + 16) * 2] = white
+            if 200 <= y < 216:
+                for bit in range(8):
+                    if (f >> bit) & 1:
+                        x0 = 16 + bit * 12
+                        row[x0 * 2:(x0 + 8) * 2] = red
+            out += row
+        frames.append(bytes(out))
+    return frames
+
+
+BUTTONS = [  # bits de joypad_buttons_t.raw (16 bits, el primer campo es el bit 15)
+    (15, "A"), (14, "B"), (13, "Z"), (12, "START"), (11, "ARRIBA"), (10, "ABAJO"),
+    (9, "IZQ"), (8, "DER"), (5, "L"), (4, "R"),
+    (3, "C-ARR"), (2, "C-ABA"), (1, "C-IZQ"), (0, "C-DER"),
+]
+
+
+def describe_buttons(raw):
+    names = [n for bit, n in BUTTONS if (raw >> bit) & 1]
+    return " ".join(names) if names else "-"
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Puente PSX64: prueba de velocidad")
+    ap.add_argument("--puerto", help="puerto serie del SummerCart64 (p. ej. COM5)")
+    ap.add_argument("--listar", action="store_true", help="mostrar puertos serie")
+    ap.add_argument("--max", action="store_true", help="mandar lo más rápido posible (sin límite de 60/s)")
+    args = ap.parse_args()
+
+    if args.listar:
+        for p in serial.tools.list_ports.comports():
+            print(f"{p.device}: {p.description}  VID={p.vid} PID={p.pid} SN={p.serial_number}")
+        return
+
+    if args.puerto:
+        sc = SC64(args.puerto)
+        ok, d = sc.call(b"v")
+        if not ok or d[:4] != b"SCv2":
+            print(f"{args.puerto} no responde como SummerCart64 (respuesta: {d!r})")
+            return
+        dev = args.puerto
+    else:
+        sc, dev = find_port()
+        if not sc:
+            print("No encontré el SummerCart64. Revisa el cable USB (que sea de datos)")
+            print("y prueba con --listar para ver los puertos.")
+            return
+    ok, ver = sc.call(b"V")
+    if ok and len(ver) >= 8:
+        major, minor, rev = struct.unpack(">HHI", ver[:8])
+        print(f"SummerCart64 en {dev}, firmware {major}.{minor}.{rev}")
+    else:
+        print(f"SummerCart64 en {dev}")
+
+    state = {"shown": -1, "buttons": 0, "fps": 0, "msgs": 0}
+
+    def on_data(dtype, payload):
+        if dtype == 0x02 and len(payload) >= 16:
+            shown, buttons, stick, fps = struct.unpack(">IIII", payload[:16])
+            state["shown"] = -1 if shown == 0xFFFFFFFF else shown
+            state["buttons"] = buttons
+            state["fps"] = fps
+            state["msgs"] += 1
+
+    sc.on_data = on_data
+
+    print("Preparando animación de prueba...")
+    frames = make_test_frames()
+    print("Enviando. Ctrl+C para terminar.\n")
+
+    n = 0
+    period = 0.0 if args.max else 1.0 / 60.0
+    next_t = time.perf_counter()
+    sent_bytes = 0
+    t_stat = time.time()
+    sent_win = 0
+    try:
+        while True:
+            if period:
+                now = time.perf_counter()
+                if now < next_t:
+                    time.sleep(max(0.0, next_t - now - 0.001))
+                    while time.perf_counter() < next_t:
+                        pass
+                next_t = max(next_t + period, time.perf_counter() - period)
+            # no pisar una casilla que la consola aún no terminó de leer
+            t_wait = time.time()
+            while n - state["shown"] > NSLOTS - 1:
+                if time.time() - t_wait > 2:
+                    print("La consola no responde: ¿está cargada puente.z64?")
+                    t_wait = time.time()
+                time.sleep(0.0005)
+            slot = n % NSLOTS
+            if n == 0:
+                ok, _ = sc.call(b"M", SLOT0, FRAME_BYTES, frames[0], timeout=5)
+                if not ok:
+                    print("El SummerCart64 rechazó la escritura en su memoria" if ok is False
+                          else "El SummerCart64 no confirmó la escritura (tiempo agotado)")
+                    return
+            else:
+                sc.send(b"M", SLOT0 + slot * SLOT_SIZE, FRAME_BYTES, frames[n % len(frames)])
+            sc.send(b"M", HDR, 16, struct.pack(">IIII", MAGIC, n, W, H))
+            sc.drop_responses()
+            sent_bytes += FRAME_BYTES + 16
+            sent_win += 1
+            n += 1
+            now = time.time()
+            if now - t_stat >= 1.0:
+                dt = now - t_stat
+                print(f"enviadas {sent_win / dt:5.1f}/s | mostradas en consola {state['fps']:3d}/s | "
+                      f"USB {sent_bytes / dt / 1e6:5.2f} MB/s | mando: {describe_buttons(state['buttons'])}")
+                sent_win = 0
+                sent_bytes = 0
+                t_stat = now
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sc.close()
+
+
+if __name__ == "__main__":
+    main()
