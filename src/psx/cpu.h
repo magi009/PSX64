@@ -33,6 +33,14 @@ typedef struct psx_cpu {
     uint32_t next_pc;   /* la siguiente (para delay slots) */
     uint32_t cur_pc;    /* instrucción en ejecución */
 
+    /* Usados por el código generado del recompilador (deben ir antes de
+     * cualquier puntero para que el desplazamiento sea igual en 32/64 bits) */
+    uint32_t dr_tmp;    /* resultado de carga diferido (delay de carga) */
+    uint32_t dr_tmp2;   /* segundo espacio (dos cargas diferidas seguidas) */
+    uint32_t dr_discard;/* destino de cargas anuladas por otra carga al mismo registro */
+    uint32_t dr_exc;    /* !=0 si un helper provocó una excepción */
+    uint32_t exc_count; /* contador de excepciones tomadas */
+
     /* Delay de carga: el valor llega al registro una instrucción después */
     uint32_t ld_reg, ld_val;   /* carga emitida por la instrucción actual */
     uint32_t dl_reg, dl_val;   /* carga pendiente de la instrucción anterior */
@@ -68,6 +76,17 @@ uint32_t psx_cpu_step(psx_cpu_t *c);
 
 /* Ejecuta aprox. 'cycles' ciclos, avanzando también el bus (timers, vblank) */
 void psx_cpu_run(psx_cpu_t *c, uint32_t cycles);
+
+/* --- Para el recompilador --- */
+/* Ejecuta UNA instrucción ya decodificada como si estuviera en 'pc'
+ * (in_delay = está en un delay slot). Aplica la carga al instante. */
+void psx_cpu_exec_one(psx_cpu_t *c, uint32_t ins, uint32_t pc, bool in_delay);
+/* Lanza una excepción con cur_pc = pc */
+void psx_cpu_raise(psx_cpu_t *c, uint32_t code, uint32_t pc, bool in_delay);
+/* Hooks de TTY / carga lateral para el PC actual */
+void psx_cpu_hooks(psx_cpu_t *c);
+/* Reevalúa interrupciones; si se toma una, devuelve true (PC ya cambió) */
+bool psx_cpu_check_irq(psx_cpu_t *c);
 
 /* Copia un PS-X EXE en RAM y salta a él. Devuelve false si es inválido. */
 bool psx_cpu_load_exe(psx_cpu_t *c, const uint8_t *exe, uint32_t size);

@@ -48,6 +48,12 @@ typedef struct psx_bus {
 
     uint16_t spu_regs[0x200];  /* 0x1F801C00-0x1F801FFF */
 
+    /* Recompilador: marca de código compilado por cada 256 bytes de RAM.
+     * Si se escribe en un bloque marcado se avisa para descartar el código. */
+    uint8_t *code_page;
+    void (*invalidate)(void *user, uint32_t ram_off);
+    void *invalidate_user;
+
     /* Contadores para depuración */
     uint32_t unhandled_reads, unhandled_writes;
     uint32_t last_unhandled_addr;
@@ -74,6 +80,13 @@ void psx_bus_tick(psx_bus_t *b, uint32_t cycles);
 
 void psx_bus_irq(psx_bus_t *b, int irq);
 static inline bool psx_bus_irq_pending(const psx_bus_t *b) { return (b->i_stat & b->i_mask) != 0; }
+
+#define PSX_CODE_PAGE_SHIFT 8
+static inline void psx_bus_ram_written(psx_bus_t *b, uint32_t ram_off)
+{
+    if (b->code_page && b->code_page[ram_off >> PSX_CODE_PAGE_SHIFT])
+        b->invalidate(b->invalidate_user, ram_off);
+}
 
 /* Convierte dirección virtual a física */
 static inline uint32_t psx_phys(uint32_t addr)

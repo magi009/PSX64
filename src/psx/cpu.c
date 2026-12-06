@@ -92,6 +92,7 @@ static void exception(psx_cpu_t *c, uint32_t code)
     c->check_hooks = true;
     c->bus->irq_dirty = true;   /* SR cambió */
     c->last_exception = code;
+    c->exc_count++;
 }
 
 static void exception_cop(psx_cpu_t *c, uint32_t cop)
@@ -145,7 +146,7 @@ static inline void store32(psx_cpu_t *c, uint32_t a, uint32_t v)
 {
     if (unlikely(cache_isolated(c))) return;
     uint32_t pa = psx_phys(a);
-    if (FAST_RAM(pa)) { mem_w32(c->bus->ram, pa & 0x1FFFFF, v); return; }
+    if (FAST_RAM(pa)) { mem_w32(c->bus->ram, pa & 0x1FFFFF, v); psx_bus_ram_written(c->bus, pa & 0x1FFFFF); return; }
     if (FAST_SCRATCH(pa)) { mem_w32(c->bus->scratch, pa & 0x3FF, v); return; }
     psx_bus_write32(c->bus, a, v);
 }
@@ -153,7 +154,7 @@ static inline void store16(psx_cpu_t *c, uint32_t a, uint16_t v)
 {
     if (unlikely(cache_isolated(c))) return;
     uint32_t pa = psx_phys(a);
-    if (FAST_RAM(pa)) { mem_w16(c->bus->ram, pa & 0x1FFFFF, v); return; }
+    if (FAST_RAM(pa)) { mem_w16(c->bus->ram, pa & 0x1FFFFF, v); psx_bus_ram_written(c->bus, pa & 0x1FFFFF); return; }
     if (FAST_SCRATCH(pa)) { mem_w16(c->bus->scratch, pa & 0x3FF, v); return; }
     psx_bus_write16(c->bus, a, v);
 }
@@ -161,7 +162,7 @@ static inline void store8(psx_cpu_t *c, uint32_t a, uint8_t v)
 {
     if (unlikely(cache_isolated(c))) return;
     uint32_t pa = psx_phys(a);
-    if (FAST_RAM(pa)) { mem_w8(c->bus->ram, pa & 0x1FFFFF, v); return; }
+    if (FAST_RAM(pa)) { mem_w8(c->bus->ram, pa & 0x1FFFFF, v); psx_bus_ram_written(c->bus, pa & 0x1FFFFF); return; }
     if (FAST_SCRATCH(pa)) { mem_w8(c->bus->scratch, pa & 0x3FF, v); return; }
     psx_bus_write8(c->bus, a, v);
 }
@@ -500,7 +501,7 @@ bool psx_cpu_load_exe(psx_cpu_t *c, const uint8_t *exe, uint32_t size)
     return true;
 }
 
-static inline void hooks(psx_cpu_t *c)
+void psx_cpu_hooks(psx_cpu_t *c)
 {
     uint32_t pa = c->pc & 0x1FFFFFFFu;
 
@@ -532,7 +533,7 @@ static inline __attribute__((always_inline)) void step_inner(psx_cpu_t *c)
      * el destino de un salto: sólo ahí pueden ocurrir los hooks (A0/B0/shell). */
     if (unlikely(c->check_hooks)) {
         c->check_hooks = false;
-        hooks(c);
+        psx_cpu_hooks(c);
     }
 
     c->delay_slot = c->branch;
@@ -585,4 +586,46 @@ void psx_cpu_run(psx_cpu_t *c, uint32_t cycles)
         psx_bus_tick(c->bus, n);
         cycles -= n;
     }
+}
+
+/* ---------------------------------------------------------------- */
+/* Interfaz para el recompilador                                    */
+
+void psx_cpu_exec_one(psx_cpu_t *c, uint32_t ins, uint32_t pc, bool in_delay)
+{
+    c->dl_reg = 0;
+    c->ld_reg = 0;
+    c->cur_pc = pc;
+    c->delay_slot = in_delay;
+    c->branch = false;
+    c->pc = pc + 4;
+    c->next_pc = pc + 8;
+    execute(c, ins);
+    if (c->ld_reg) { c->r[c->ld_reg] = c->ld_val; c->ld_reg = 0; }
+    c->r[0] = 0;
+    c->delay_slot = false;
+}
+
+void psx_cpu_raise(psx_cpu_t *c, uint32_t code, uint32_t pc, bool in_delay)
+{
+    c->cur_pc = pc;
+    c->delay_slot = in_delay;
+    exception(c, code);
+    c->delay_slot = false;
+}
+
+bool psx_cpu_check_irq(psx_cpu_t *c)
+{
+    if (!c->bus->irq_dirty) return false;
+    c->bus->irq_dirty = false;
+    if (psx_bus_irq_pending(c->bus)) CAUSE |= 1u << 10;
+    else CAUSE &= ~(1u << 10);
+    if ((SR & 1) && (SR & CAUSE & 0xFF00u)) {
+        c->cur_pc = c->pc;
+        c->delay_slot = false;
+        exception(c, EXC_INT);
+        c->delay_slot = false;
+        return true;
+    }
+    return false;
 }

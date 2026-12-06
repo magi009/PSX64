@@ -9,7 +9,7 @@ include $(N64_INST)/include/n64.mk
 
 N64_CFLAGS += -O2
 
-SRCS = main.c psx/cpu.c psx/bus.c psx/gpu_stub.c
+SRCS = main.c psx/cpu.c psx/bus.c psx/gpu_stub.c psx/dynarec.c
 OBJS = $(SRCS:%.c=$(BUILD_DIR)/%.o)
 
 all: psx64.z64

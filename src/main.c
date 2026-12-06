@@ -7,7 +7,8 @@
  *   sd:/psx/bios.bin    BIOS de PS1 (512 KB, volcada de tu consola)
  *   sd:/psx/test.exe    (opcional) PS-X EXE que se carga al llegar al shell
  *
- * Controles: START = reiniciar, Z = pausar/continuar
+ * Controles: START = reiniciar, Z = pausar/continuar,
+ *            R = cambiar entre recompilador e intérprete
  */
 #include <libdragon.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@
 #include "psx/cpu.h"
 #include "psx/bus.h"
 #include "psx/gpu_stub.h"
+#include "psx/dynarec.h"
 
 #define PSX_CPU_HZ       33868800u
 #define CYCLES_PER_SLICE 200000u      /* ciclos PSX entre redibujos */
@@ -93,16 +95,23 @@ static const char *bios_paths[] = {
 
 static psx_bus_t bus;
 static psx_cpu_t cpu;
+static dr_t *dr;          /* recompilador (NULL si no hay memoria) */
+static bool use_dr = true;
 
 static void draw(bool paused, uint32_t speed_pct)
 {
     console_clear();
-    printf("PSX64 etapa 1 %s\n", paused ? "[PAUSA]" : "");
+    printf("PSX64 %s %s\n", (dr && use_dr) ? "RECOMPILADOR" : "INTERPRETE", paused ? "[PAUSA]" : "");
     printf("PC %08X  instr %lluK\n", (unsigned)cpu.pc,
            (unsigned long long)(cpu.instr_count / 1000));
     printf("vel %lu%%  GP0 %lu  GTE %lu\n",
            (unsigned long)speed_pct, (unsigned long)gpu_stub_gp0_count(),
            (unsigned long)cpu.gte_warned);
+    if (dr && use_dr)
+        printf("bloques %lu  codigo %luK  R=cambiar\n",
+               (unsigned long)dr->stat_compiled, (unsigned long)(dr->code_used / 1024));
+    else
+        printf("R=cambiar\n");
     printf("--------------------------------------\n");
     for (int i = 1; i <= TTY_LINES; i++)
         printf("%s\n", tty_lines[(tty_row + i) % TTY_LINES]);
@@ -140,6 +149,9 @@ int main(void)
     psx_cpu_init(&cpu, &bus);
     cpu.tty = tty_putc;
 
+    dr = malloc(sizeof(dr_t));
+    if (dr && !dr_init(dr, &cpu)) { free(dr); dr = NULL; }
+
     uint32_t exe_size = 0;
     uint8_t *exe = load_file("sd:/psx/test.exe", &exe_size);
     if (exe) {
@@ -159,13 +171,26 @@ int main(void)
         if (btn.start) {
             psx_bus_reset(&bus);
             psx_cpu_reset(&cpu);
+            if (dr) dr_flush(dr);
+            cpu.sideload_done = false;
             tty_clear();
+        }
+        if (btn.r && dr) {
+            if (!use_dr) {
+                /* terminar un salto o carga pendiente antes de cambiar */
+                for (int i = 0; i < 4 && (cpu.branch || cpu.delay_slot || cpu.ld_reg); i++)
+                    psx_cpu_step(&cpu);
+                if (cpu.ld_reg) { cpu.r[cpu.ld_reg] = cpu.ld_val; cpu.ld_reg = 0; }
+                cpu.branch = cpu.delay_slot = false;
+            }
+            use_dr = !use_dr;
         }
         if (btn.z) paused = !paused;
 
         if (!paused) {
             uint32_t t0 = get_ticks_us();
-            psx_cpu_run(&cpu, CYCLES_PER_SLICE);
+            if (dr && use_dr) dr_run(dr, CYCLES_PER_SLICE);
+            else psx_cpu_run(&cpu, CYCLES_PER_SLICE);
             real_us += get_ticks_us() - t0;
             emu_us  += (uint64_t)CYCLES_PER_SLICE * 1000000u / PSX_CPU_HZ;
         }

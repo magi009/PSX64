@@ -114,6 +114,7 @@ static void dma_run(psx_bus_t *b, int ch)
         while (n--) {
             uint32_t v = n ? ((addr - 4) & 0x1FFFFF) : 0x00FFFFFF;
             mem_w32(b->ram, addr, v);
+            psx_bus_ram_written(b, addr);
             addr = (addr - 4) & 0x1FFFFC;
         }
     } else if (sync == 2) {
@@ -148,6 +149,7 @@ static void dma_run(psx_bus_t *b, int ch)
                 uint32_t v = 0;
                 if (ch == 2) v = gpu_stub_read();
                 mem_w32(b->ram, addr, v);
+                psx_bus_ram_written(b, addr);
             }
             addr = (addr + step) & 0x1FFFFC;
         }
@@ -404,7 +406,7 @@ uint8_t psx_bus_read8(psx_bus_t *b, uint32_t addr)
 void psx_bus_write32(psx_bus_t *b, uint32_t addr, uint32_t v)
 {
     uint32_t pa = psx_phys(addr);
-    if (IS_RAM(pa))     { mem_w32(b->ram, pa & 0x1FFFFF, v); return; }
+    if (IS_RAM(pa))     { mem_w32(b->ram, pa & 0x1FFFFF, v); psx_bus_ram_written(b, pa & 0x1FFFFF); return; }
     if (IS_SCRATCH(pa)) { mem_w32(b->scratch, pa & 0x3FF, v); return; }
     if (IS_IO(pa))      { io_write(b, pa, v, 4); return; }
     if (IS_BIOS(pa) || IS_EXP1(pa)) return;
@@ -416,7 +418,7 @@ void psx_bus_write32(psx_bus_t *b, uint32_t addr, uint32_t v)
 void psx_bus_write16(psx_bus_t *b, uint32_t addr, uint16_t v)
 {
     uint32_t pa = psx_phys(addr);
-    if (IS_RAM(pa))     { mem_w16(b->ram, pa & 0x1FFFFF, v); return; }
+    if (IS_RAM(pa))     { mem_w16(b->ram, pa & 0x1FFFFF, v); psx_bus_ram_written(b, pa & 0x1FFFFF); return; }
     if (IS_SCRATCH(pa)) { mem_w16(b->scratch, pa & 0x3FF, v); return; }
     if (IS_IO(pa))      { io_write(b, pa, v, 2); return; }
     if (IS_BIOS(pa) || IS_EXP1(pa)) return;
@@ -427,7 +429,7 @@ void psx_bus_write16(psx_bus_t *b, uint32_t addr, uint16_t v)
 void psx_bus_write8(psx_bus_t *b, uint32_t addr, uint8_t v)
 {
     uint32_t pa = psx_phys(addr);
-    if (IS_RAM(pa))     { mem_w8(b->ram, pa & 0x1FFFFF, v); return; }
+    if (IS_RAM(pa))     { mem_w8(b->ram, pa & 0x1FFFFF, v); psx_bus_ram_written(b, pa & 0x1FFFFF); return; }
     if (IS_SCRATCH(pa)) { mem_w8(b->scratch, pa & 0x3FF, v); return; }
     if (IS_IO(pa))      { io_write(b, pa, v, 1); return; }
     if (IS_BIOS(pa) || IS_EXP1(pa)) return;
