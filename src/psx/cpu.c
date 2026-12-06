@@ -12,6 +12,7 @@
  */
 #include "cpu.h"
 #include "endian.h"
+#include "gte.h"
 #include <string.h>
 
 #define likely(x)   __builtin_expect(!!(x), 1)
@@ -42,6 +43,7 @@ void psx_cpu_reset(psx_cpu_t *c)
     c->branch = c->delay_slot = false;
     c->check_hooks = true;
     c->bus->irq_dirty = true;
+    gte_reset();
     c->cop0[COP0_PRID] = 0x00000002u;
     c->cop0[COP0_SR] = 0x00400000u; /* BEV=1 */
     c->instr_count = 0;
@@ -216,7 +218,7 @@ static void op_cop0(psx_cpu_t *c, uint32_t ins)
 }
 
 /* ---------------------------------------------------------------- */
-/* COP2 / GTE (stub, etapa 4)                                       */
+/* COP2 / GTE                                                       */
 
 static void op_cop2(psx_cpu_t *c, uint32_t ins)
 {
@@ -224,11 +226,19 @@ static void op_cop2(psx_cpu_t *c, uint32_t ins)
         exception_cop(c, 2);
         return;
     }
-    uint32_t rs = (ins >> 21) & 31, rt = (ins >> 16) & 31;
-    c->gte_warned++;
-    if (rs == 0x00 || rs == 0x02) /* MFC2 / CFC2 */
-        set_load(c, rt, 0);
-    /* MTC2 / CTC2 / comandos: se ignoran por ahora */
+    uint32_t rs = (ins >> 21) & 31, rt = (ins >> 16) & 31, rd = (ins >> 11) & 31;
+    c->gte_warned++;   /* contador de uso del GTE */
+    if (rs & 0x10) {                      /* comando */
+        gte_command(ins & 0x1FFFFFF);
+        return;
+    }
+    switch (rs) {
+    case 0x00: set_load(c, rt, gte_read_data(rd)); break;   /* MFC2 */
+    case 0x02: set_load(c, rt, gte_read_ctrl(rd)); break;   /* CFC2 */
+    case 0x04: gte_write_data(rd, c->r[rt]); break;         /* MTC2 */
+    case 0x06: gte_write_ctrl(rd, c->r[rt]); break;         /* CTC2 */
+    default: exception(c, EXC_RI); break;
+    }
 }
 
 /* ---------------------------------------------------------------- */
@@ -442,16 +452,16 @@ static void execute(psx_cpu_t *c, uint32_t ins)
     case 0x30: case 0x31: case 0x33: /* LWC0/1/3 */
         exception_cop(c, op & 3);
         break;
-    case 0x32: /* LWC2 (GTE, stub) */
+    case 0x32: /* LWC2 */
         if (!(SR & (1u << 30))) { exception_cop(c, 2); break; }
-        if (check_align(c, addr, 3, EXC_ADEL)) { (void)load32(c, addr); c->gte_warned++; }
+        if (check_align(c, addr, 3, EXC_ADEL)) gte_write_data(rt, load32(c, addr));
         break;
     case 0x38: case 0x39: case 0x3B: /* SWC0/1/3 */
         exception_cop(c, op & 3);
         break;
-    case 0x3A: /* SWC2 (GTE, stub) */
+    case 0x3A: /* SWC2 */
         if (!(SR & (1u << 30))) { exception_cop(c, 2); break; }
-        if (check_align(c, addr, 3, EXC_ADES)) { store32(c, addr, 0); c->gte_warned++; }
+        if (check_align(c, addr, 3, EXC_ADES)) store32(c, addr, gte_read_data(rt));
         break;
     default:
         exception(c, EXC_RI);

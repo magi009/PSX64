@@ -9,6 +9,7 @@
 #include "endian.h"
 #include "gpu.h"
 #include "cdrom.h"
+#include "sio.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +58,7 @@ void psx_bus_reset(psx_bus_t *b)
     b->unhandled_reads = b->unhandled_writes = 0;
     gpu_reset();
     cdrom_reset();
+    sio_reset();
 }
 
 bool psx_bus_load_bios(psx_bus_t *b, const uint8_t *data, uint32_t size)
@@ -281,6 +283,7 @@ void psx_bus_tick(psx_bus_t *b, uint32_t cycles)
     }
 
     cdrom_tick(b, cycles);
+    sio_tick(b, cycles);
 
     b->vblank_cycles += cycles;
     if (b->vblank_cycles >= VBLANK_PERIOD) {
@@ -298,9 +301,9 @@ static uint32_t io_read(psx_bus_t *b, uint32_t pa, int size)
     uint32_t off = pa - 0x1F801000u;
 
     if (off < 0x24) return b->memctl[off >> 2];
-    if (off >= 0x40 && off < 0x60) {           /* Pad / SIO */
-        if ((off & 0xF) == 0x4) return 0x00000007; /* TX listo, RX vacío */
-        if ((off & 0xF) == 0x0) return 0xFF;
+    if (off >= 0x40 && off < 0x50) return sio_read(off - 0x40, size);   /* mandos */
+    if (off >= 0x50 && off < 0x60) {           /* SIO1 (puerto serie): sin uso */
+        if ((off & 0xF) == 0x4) return 0x00000007;
         return 0;
     }
     if (off == 0x60) return b->ram_size;
@@ -332,7 +335,8 @@ static void io_write(psx_bus_t *b, uint32_t pa, uint32_t v, int size)
     uint32_t off = pa - 0x1F801000u;
 
     if (off < 0x24) { b->memctl[off >> 2] = v; return; }
-    if (off >= 0x40 && off < 0x60) return;     /* Pad / SIO */
+    if (off >= 0x40 && off < 0x50) { sio_write(off - 0x40, v, size); return; }
+    if (off >= 0x50 && off < 0x60) return;     /* SIO1 */
     if (off == 0x60) { b->ram_size = v; return; }
     if (off == 0x70) { b->i_stat &= v; b->irq_dirty = true; b->istat_writes++; return; }
     if (off == 0x74) { b->i_mask = v & 0x7FF; b->irq_dirty = true; return; }

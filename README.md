@@ -11,8 +11,9 @@ y corre sobre el CPU del N64 (o del Analogue 3D, que lo reproduce en FPGA).
 | GPU: software + aceleración con el RDP de la N64 | ✅ intro de Sony completa, menú de la BIOS |
 | CD-ROM: comandos, interrupciones, lectura de sectores, DMA | ✅ la BIOS arranca un disco (.bin/.iso) hasta ejecutar su programa |
 | Mapa de memoria, interrupciones, timers, DMA | ✅ |
-| GTE (COP2) | ⏳ siguiente etapa (necesario para juegos 3D) |
-| Controles, tarjeta de memoria, SPU (sonido) | ⏳ |
+| GTE (COP2): todos los comandos, con sus peculiaridades del hardware | ✅ 37 pruebas |
+| Mando digital (puerto 1) | ✅ |
+| Tarjeta de memoria, SPU (sonido), pistas de audio del CD | ⏳ |
 
 ## 1. Probar en el PC (recomendado primero)
 
@@ -68,23 +69,39 @@ La BIOS tiene derechos de autor: usa un volcado de **tu propia** consola.
 
 Abre `psx64.z64` desde el menú del SummerCart64.
 
+Mando de PlayStation en el mando de N64:
+
+| N64 | PS1 |
+|---|---|
+| Cruceta o stick | Cruceta |
+| A / B | ✕ / □ |
+| C-derecha / C-arriba | ○ / △ |
+| L / R | L1 / R1 |
+| Z / C-abajo | L2 / R2 |
+| C-izquierda / START | SELECT / START |
+
+Atajos del emulador (mantén **L+R** y pulsa):
+
 - **START**: reiniciar  **Z**: pausar/continuar
-- **R**: recompilador / intérprete  **L**: información en pantalla
+- **A**: recompilador / intérprete  **B**: información en pantalla
 - **C-abajo**: dibujo con el RDP / por software
 - Arriba: motor, velocidad real respecto a una PS1 y comandos de GPU.
 - Con el SC64 conectado por USB, `sc64deployer debug` muestra el mismo TTY
   en el PC (más cómodo para leer logs largos).
 
-Con la BIOS sola deberías ver los mensajes del kernel al arrancar. Después se
-queda esperando porque todavía no hay GPU ni CD-ROM: eso es lo esperado.
+Sin disco arranca el menú de la BIOS (tarjeta de memoria / reproductor de CD),
+que ya se maneja con el mando.
+
+El GTE (coprocesador 3D de la PS1) está completo, así que los juegos 3D ya
+pueden calcular su geometría.
 
 Para confirmar que la carga de EXE funciona, genera `hola.exe` con
 `python3 tools/mkhola.py hola.exe`, cópialo como `sd:/psx/test.exe` y debería
 aparecer "Hola desde PSX64!" después de los mensajes de la BIOS.
 
 Para probar el CPU de verdad, pon como `test.exe` una suite de pruebas de CPU
-para PS1 (por ejemplo las de Amidog). Las pruebas de GTE fallarán hasta la
-etapa 4.
+para PS1 (por ejemplo las de Amidog). Las de GTE también
+deberían pasar.
 
 ## Estructura
 

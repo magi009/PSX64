@@ -231,9 +231,21 @@ static uint32_t I_(uint32_t op, uint32_t rs, uint32_t rt, uint32_t imm)
 static uint32_t rreg(void) { uint32_t r = rnd() % 28; return r == 0 ? 1 : r; } /* 1..27, r28 = base */
 static uint32_t sreg(void) { return rnd() % 29; }                              /* puede ser r0 o base */
 
+static uint32_t cop2(uint32_t rs, uint32_t rt, uint32_t rd) { return (0x12u << 26) | (rs << 21) | (rt << 16) | (rd << 11); }
+
 static uint32_t rand_simple(bool allow_load)
 {
-    uint32_t k = rnd() % (allow_load ? 14 : 10);
+    uint32_t k = rnd() % (allow_load ? 17 : 12);
+    if (k == 10) return cop2(4, sreg(), rnd() % 32);            /* MTC2 */
+    if (k == 11) {
+        if (rnd() & 1) return cop2(6, sreg(), rnd() % 32);       /* CTC2 */
+        static const uint32_t cmds[] = { 0x01, 0x06, 0x0C, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16,
+                                         0x1B, 0x1C, 0x1E, 0x20, 0x28, 0x29, 0x2A, 0x2D, 0x2E,
+                                         0x30, 0x3D, 0x3E, 0x3F };
+        uint32_t c = cmds[rnd() % (sizeof(cmds) / sizeof(cmds[0]))] | (rnd() & ((1u << 19) | (1u << 10) | (0xFu << 13)));
+        return (0x12u << 26) | (1u << 25) | c;                   /* comando */
+    }
+    if (k >= 14) return cop2((rnd() & 1) ? 0 : 2, rreg(), rnd() % 32);   /* MFC2 / CFC2 */
     switch (k) {
     case 0: { static const uint32_t f[] = {0x21,0x23,0x24,0x25,0x26,0x27,0x2A,0x2B};
               return R_(f[rnd() % 8], sreg(), sreg(), rreg(), 0); }
@@ -307,6 +319,7 @@ static void load_case(const uint32_t *prog, int nwords, uint32_t seed_data)
     for (int r = 1; r < 32; r++) { s = s * 1664525u + 1013904223u; cpu.r[r] = (r % 3) ? s : (s & 0xFF); }
     cpu.r[28] = DATA_BASE;
     cpu.hi = 0x13579BDF; cpu.lo = 0x2468ACE0;
+    cpu.cop0[COP0_SR] |= 1u << 30;   /* GTE habilitado */
     cpu.pc = PROG_BASE; cpu.next_pc = PROG_BASE + 4;
 }
 

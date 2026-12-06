@@ -12,6 +12,7 @@
 #include "../src/psx/bus.h"
 #include "../src/psx/gpu.h"
 #include "../src/psx/cdrom.h"
+#include "../src/psx/sio.h"
 
 static uint8_t *read_file(const char *path, uint32_t *size)
 {
@@ -163,8 +164,31 @@ int main(int argc, char **argv)
     }
 
     uint64_t limit = (argc >= 4 ? strtoull(argv[3], NULL, 10) : 200) * 1000000ull;
-    while (cpu.instr_count < limit)
+    /* PSX_PRESS="boton@inicio-fin,..." en millones de instrucciones, p. ej.
+     * "down@900-905,cross@960-965". Botones: up down left right cross circle
+     * square triangle start select l1 r1 l2 r2 */
+    const char *press = getenv("PSX_PRESS");
+    sio_set_pad(0, true, 0);
+    while (cpu.instr_count < limit) {
+        uint16_t pressed = 0;
+        if (press) {
+            static const struct { const char *n; uint16_t b; } names[] = {
+                {"up", PAD_UP}, {"down", PAD_DOWN}, {"left", PAD_LEFT}, {"right", PAD_RIGHT},
+                {"cross", PAD_CROSS}, {"circle", PAD_CIRCLE}, {"square", PAD_SQUARE},
+                {"triangle", PAD_TRIANGLE}, {"start", PAD_START}, {"select", PAD_SELECT},
+                {"l1", PAD_L1}, {"r1", PAD_R1}, {"l2", PAD_L2}, {"r2", PAD_R2} };
+            uint64_t m = cpu.instr_count / 1000000ull;
+            char buf[512]; strncpy(buf, press, sizeof(buf) - 1); buf[sizeof(buf) - 1] = 0;
+            for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+                char name[32]; unsigned a, b;
+                if (sscanf(tok, "%31[a-z0-9]@%u-%u", name, &a, &b) == 3 && m >= a && m < b)
+                    for (unsigned k = 0; k < sizeof(names) / sizeof(names[0]); k++)
+                        if (!strcmp(names[k].n, name)) pressed |= names[k].b;
+            }
+        }
+        sio_set_pad(0, true, pressed);
         psx_cpu_run(&cpu, 100000);
+    }
 
     if (getenv("PSX_IRQ")) {
         memset(bus.irq_count, 0, sizeof(bus.irq_count)); bus.istat_writes = 0;

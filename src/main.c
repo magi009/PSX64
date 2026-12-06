@@ -8,9 +8,10 @@
  * Al arrancar aparece un menú para elegir el disco (o ninguno).
  *   sd:/psx/test.exe    (opcional) PS-X EXE que se carga al llegar al shell
  *
- * Controles: START = reiniciar, Z = pausar/continuar,
- *            R = cambiar entre recompilador e intérprete,
- *            L = información en pantalla (estado / estado + texto / nada),
+ * Mando PS1: cruceta/stick, A=X, B=Cuadrado, C-der=Circulo, C-arr=Triangulo,
+ *            L=L1, R=R1, Z=L2, C-abajo=R2, C-izq=SELECT, START=START.
+ * Atajos (mantener L+R): START = reiniciar, Z = pausar/continuar,
+ *            A = recompilador / intérprete, B = información en pantalla,
  *            C-abajo = dibujar con el RDP o por software
  */
 #include <libdragon.h>
@@ -24,6 +25,7 @@
 #include "psx/gpu.h"
 #include "psx/dynarec.h"
 #include "psx/cdrom.h"
+#include "psx/sio.h"
 #include "gpu_rdp.h"
 
 #define PSX_CPU_HZ       33868800u
@@ -207,6 +209,27 @@ static psx_bus_t bus;
 static psx_cpu_t cpu;
 static dr_t *dr;
 static bool use_dr = true;
+/* Mando de N64 -> mando de PS1 */
+static uint16_t map_pad(joypad_buttons_t h, joypad_inputs_t in)
+{
+    uint16_t p = 0;
+    if (h.d_up    || in.stick_y >  40) p |= PAD_UP;
+    if (h.d_down  || in.stick_y < -40) p |= PAD_DOWN;
+    if (h.d_left  || in.stick_x < -40) p |= PAD_LEFT;
+    if (h.d_right || in.stick_x >  40) p |= PAD_RIGHT;
+    if (h.a) p |= PAD_CROSS;
+    if (h.b) p |= PAD_SQUARE;
+    if (h.c_right) p |= PAD_CIRCLE;
+    if (h.c_up) p |= PAD_TRIANGLE;
+    if (h.l) p |= PAD_L1;
+    if (h.r) p |= PAD_R1;
+    if (h.z) p |= PAD_L2;
+    if (h.c_down) p |= PAD_R2;
+    if (h.c_left) p |= PAD_SELECT;
+    if (h.start) p |= PAD_START;
+    return p;
+}
+
 static int overlay = 1;      /* 0 = nada, 1 = estado, 2 = estado + texto */
 static bool rdp_ok;          /* hay memoria para el backend RDP */
 
@@ -331,16 +354,18 @@ int main(void)
     for (;;) {
         joypad_poll();
         joypad_buttons_t btn = joypad_get_buttons_pressed(JOYPAD_PORT_1);
-        if (btn.start) {
+        joypad_buttons_t hold = joypad_get_buttons(JOYPAD_PORT_1);
+        bool combo = hold.l && hold.r;   /* L+R: atajos del emulador */
+        if (combo && btn.start) {
             psx_bus_reset(&bus);
             psx_cpu_reset(&cpu);
             if (dr) dr_flush(dr);
             tty_clear();
         }
-        if (btn.z) paused = !paused;
-        if (btn.l) overlay = (overlay + 1) % 3;
-        if (btn.c_down && rdp_ok) gpu_set_hw(gpu_hw_target() ? NULL : gpu_rdp_ops());
-        if (btn.r && dr) {
+        if (combo && btn.z) paused = !paused;
+        if (combo && btn.b) overlay = (overlay + 1) % 3;
+        if (combo && btn.c_down && rdp_ok) gpu_set_hw(gpu_hw_target() ? NULL : gpu_rdp_ops());
+        if (combo && btn.a && dr) {
             if (!use_dr) {
                 for (int i = 0; i < 4 && (cpu.branch || cpu.delay_slot || cpu.ld_reg); i++)
                     psx_cpu_step(&cpu);
@@ -349,6 +374,7 @@ int main(void)
             }
             use_dr = !use_dr;
         }
+        sio_set_pad(0, true, combo ? 0 : map_pad(hold, joypad_get_inputs(JOYPAD_PORT_1)));
 
         if (!paused) {
             if (dr && use_dr) dr_run(dr, CYCLES_PER_SLICE);
