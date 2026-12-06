@@ -54,6 +54,8 @@ typedef struct psx_bus {
     void *invalidate_user;
 
     /* Contadores para depuración */
+    uint32_t irq_count[11], istat_writes;
+    uint32_t dma_runs[7], dma_words[7], dma_last_chcr[7], dma_last_bcr[7];
     uint32_t unhandled_reads, unhandled_writes;
     uint32_t last_unhandled_addr;
 } psx_bus_t;

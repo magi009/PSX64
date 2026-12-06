@@ -11,6 +11,7 @@
 #include "../src/psx/cpu.h"
 #include "../src/psx/bus.h"
 #include "../src/psx/gpu.h"
+#include "../src/psx/cdrom.h"
 
 static uint8_t *read_file(const char *path, uint32_t *size)
 {
@@ -100,6 +101,21 @@ static void write_ppm(const char *path, int x0, int y0, int w, int h)
     fclose(f);
 }
 
+/* ---- Disco ---- */
+static FILE *disc;
+static bool disc_raw;
+
+static bool disc_read(void *user, uint32_t lba, uint8_t *out)
+{
+    (void)user;
+    long sz = disc_raw ? 2352 : 2048;
+    if (fseek(disc, (long)lba * sz, SEEK_SET)) return false;
+    return fread(out, 1, (size_t)sz, disc) == (size_t)sz;
+}
+
+#include <stdarg.h>
+static void cdlog(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); }
+
 static void tty(char ch, void *u) { (void)u; putchar(ch); fflush(stdout); }
 
 int main(int argc, char **argv)
@@ -135,11 +151,62 @@ int main(int argc, char **argv)
         cpu.sideload_size = esize;
     }
 
+    if (argc >= 6) {
+        disc = fopen(argv[5], "rb");
+        if (!disc) { fprintf(stderr, "no se pudo abrir el disco %s\n", argv[5]); return 1; }
+        fseek(disc, 0, SEEK_END);
+        long n = ftell(disc);
+        disc_raw = (n % 2352) == 0;
+        if (getenv("PSX_CDLOG")) cdrom_set_log(cdlog);
+        cdrom_set_disc(disc_read, NULL, disc_raw, (uint32_t)(n / (disc_raw ? 2352 : 2048)));
+        fprintf(stderr, "disco: %s, %ld sectores (%s)\n", argv[5], n / (disc_raw ? 2352 : 2048), disc_raw ? "bin" : "iso");
+    }
+
     uint64_t limit = (argc >= 4 ? strtoull(argv[3], NULL, 10) : 200) * 1000000ull;
     while (cpu.instr_count < limit)
         psx_cpu_run(&cpu, 100000);
 
-    if (argc >= 5) {
+    if (getenv("PSX_IRQ")) {
+        memset(bus.irq_count, 0, sizeof(bus.irq_count)); bus.istat_writes = 0;
+        memset(bus.dma_runs, 0, sizeof(bus.dma_runs)); memset(bus.dma_words, 0, sizeof(bus.dma_words));
+        uint32_t dicr_w = 0;
+        for (int i = 0; i < 2000000; i++) { psx_cpu_step(&cpu); if ((i & 127) == 0) psx_bus_tick(&bus, 256); }
+        (void)dicr_w;
+        fprintf(stderr, "IRQ en 2M instr:");
+        for (int i = 0; i < 11; i++) fprintf(stderr, " %d:%u", i, bus.irq_count[i]);
+        fprintf(stderr, "  escrituras I_STAT %u  DICR=%08X I_STAT=%03X\n", bus.istat_writes, bus.dicr, bus.i_stat);
+        for (int c = 0; c < 7; c++) if (bus.dma_runs[c])
+            fprintf(stderr, "  DMA%d: %u transferencias, %u palabras, CHCR=%08X BCR=%08X MADR=%06X\n", c, bus.dma_runs[c],
+                    bus.dma_words[c], bus.dma_last_chcr[c], bus.dma_last_bcr[c], bus.dma[c].madr);
+    }
+    if (getenv("PSX_PCHIST")) {
+        static uint32_t hist_ram[PSX_RAM_SIZE / 4], hist_bios[PSX_BIOS_SIZE / 4];
+        for (int i = 0; i < 5000000; i++) {
+            uint32_t pa = cpu.pc & 0x1FFFFFFF;
+            if (pa < PSX_RAM_SIZE) hist_ram[pa / 4]++;
+            else if (pa >= 0x1FC00000 && pa < 0x1FC80000) hist_bios[(pa - 0x1FC00000) / 4]++;
+            psx_cpu_step(&cpu);
+            if ((i & 127) == 0) psx_bus_tick(&bus, 256);
+        }
+        FILE *f = fopen(getenv("PSX_PCHIST"), "w");
+        for (uint32_t i = 0; i < PSX_RAM_SIZE / 4; i++) if (hist_ram[i]) fprintf(f, "%08X %u\n", i * 4, hist_ram[i]);
+        for (uint32_t i = 0; i < PSX_BIOS_SIZE / 4; i++) if (hist_bios[i]) fprintf(f, "%08X %u\n", 0xBFC00000 + i * 4, hist_bios[i]);
+        fclose(f);
+    }
+    if (getenv("PSX_DUMPRAM")) {
+        FILE *f = fopen(getenv("PSX_DUMPRAM"), "wb");
+        if (f) {
+            for (uint32_t a = 0; a < PSX_RAM_SIZE; a += 4) {
+                uint32_t w = psx_bus_read32(&bus, a);
+                fwrite(&w, 4, 1, f);
+            }
+            fclose(f);
+        }
+        fprintf(stderr, "regs: ra=%08X sp=%08X a0=%08X v0=%08X SR=%08X CAUSE=%08X I_STAT=%03X I_MASK=%03X\n",
+                cpu.r[31], cpu.r[29], cpu.r[4], cpu.r[2], cpu.cop0[COP0_SR], cpu.cop0[COP0_CAUSE], bus.i_stat, bus.i_mask);
+    }
+    fprintf(stderr, "CD-ROM: %u comandos, %u sectores leídos\n", cdrom_commands(), cdrom_sectors_read());
+    if (argc >= 5 && strcmp(argv[4], "-") != 0) {
         char path[512];
         gpu_display_t d;
         gpu_get_display(&d);

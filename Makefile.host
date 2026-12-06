@@ -4,7 +4,7 @@
 
 CC      ?= cc
 CFLAGS  ?= -O2 -g -std=gnu11 -Wall -Wextra
-CORE    := src/psx/cpu.c src/psx/bus.c src/psx/gpu.c src/psx/dynarec.c
+CORE    := src/psx/cpu.c src/psx/bus.c src/psx/gpu.c src/psx/cdrom.c src/psx/dynarec.c
 
 all: psx_host cpu_tests dr_tests
 

@@ -43,6 +43,16 @@ jobs:
           name: psx64
           path: psx64.z64
 
+      - name: Disco de prueba (hola.exe dentro de una imagen de CD)
+        run: |
+          python3 tools/mkhola.py hola.exe
+          python3 tools/mkdisc.py hola.exe disco_prueba.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: disco_prueba
+          path: disco_prueba.bin
+
       - uses: actions/upload-artifact@v4
         with:
           name: bridge_test

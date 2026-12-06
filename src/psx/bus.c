@@ -8,6 +8,7 @@
 #include "bus.h"
 #include "endian.h"
 #include "gpu.h"
+#include "cdrom.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,7 @@ void psx_bus_reset(psx_bus_t *b)
     memset(b->spu_regs, 0, sizeof(b->spu_regs));
     b->unhandled_reads = b->unhandled_writes = 0;
     gpu_reset();
+    cdrom_reset();
 }
 
 bool psx_bus_load_bios(psx_bus_t *b, const uint8_t *data, uint32_t size)
@@ -70,6 +72,7 @@ void psx_bus_irq(psx_bus_t *b, int irq)
 {
     b->i_stat |= 1u << irq;
     b->irq_dirty = true;
+    b->irq_count[irq]++;
 }
 
 /* ---------------------------------------------------------------- */
@@ -101,6 +104,9 @@ static void dma_finish(psx_bus_t *b, int ch)
 static void dma_run(psx_bus_t *b, int ch)
 {
     psx_dma_ch_t *c = &b->dma[ch];
+    b->dma_runs[ch]++;
+    b->dma_last_chcr[ch] = c->chcr;
+    b->dma_last_bcr[ch] = c->bcr;
     uint32_t sync = (c->chcr >> 9) & 3;
     bool from_ram = c->chcr & 1;
     int32_t step = (c->chcr & 2) ? -4 : 4;
@@ -125,6 +131,7 @@ static void dma_run(psx_bus_t *b, int ch)
             for (uint32_t i = 0; i < n; i++) {
                 addr = (addr + 4) & 0x1FFFFC;
                 gpu_gp0(mem_r32(b->ram, addr));
+                b->dma_words[ch]++;
             }
             if (hdr & 0x800000) break;
             addr = hdr & 0x1FFFFC;
@@ -147,6 +154,7 @@ static void dma_run(psx_bus_t *b, int ch)
             } else {
                 uint32_t v = 0;
                 if (ch == 2) v = gpu_read();
+                else if (ch == 3) v = cdrom_dma_read();
                 mem_w32(b->ram, addr, v);
                 psx_bus_ram_written(b, addr);
             }
@@ -161,8 +169,11 @@ static void dma_write(psx_bus_t *b, uint32_t off, uint32_t v)
     if (off >= 0x70) {
         if (off == 0x70) b->dpcr = v;
         else if (off == 0x74) {
+            /* bits 24-30: escribir 1 borra el flag; el bit 31 (maestro) se
+             * conserva para que dma_update_master sólo dispare la IRQ en un
+             * flanco 0 -> 1 real */
             uint32_t ack = v & 0x7F000000u;
-            b->dicr = (b->dicr & 0x7F000000u & ~ack) | (v & 0x00FF803Fu);
+            b->dicr = (b->dicr & 0xFF000000u & ~ack) | (v & 0x00FF803Fu);
             dma_update_master(b);
         }
         return;
@@ -269,6 +280,8 @@ void psx_bus_tick(psx_bus_t *b, uint32_t cycles)
         if (ticks) timer_advance(b, n, ticks);
     }
 
+    cdrom_tick(b, cycles);
+
     b->vblank_cycles += cycles;
     if (b->vblank_cycles >= VBLANK_PERIOD) {
         b->vblank_cycles -= VBLANK_PERIOD;
@@ -295,10 +308,7 @@ static uint32_t io_read(psx_bus_t *b, uint32_t pa, int size)
     if (off == 0x74) return b->i_mask;
     if (off >= 0x80 && off < 0x100) return dma_read(b, (off - 0x80) & ~3u);
     if (off >= 0x100 && off < 0x130) return timer_read(b, (off - 0x100) & ~3u);
-    if (off >= 0x800 && off < 0x804) {         /* CD-ROM (stub) */
-        if (off == 0x800) return 0x18;         /* FIFO de parámetros vacía */
-        return 0;
-    }
+    if (off >= 0x800 && off < 0x804) return cdrom_read(off - 0x800);
     if (off == 0x810) return gpu_read();
     if (off == 0x814) return gpu_stat();
     if (off >= 0x820 && off < 0x828) return 0; /* MDEC (stub) */
@@ -324,11 +334,11 @@ static void io_write(psx_bus_t *b, uint32_t pa, uint32_t v, int size)
     if (off < 0x24) { b->memctl[off >> 2] = v; return; }
     if (off >= 0x40 && off < 0x60) return;     /* Pad / SIO */
     if (off == 0x60) { b->ram_size = v; return; }
-    if (off == 0x70) { b->i_stat &= v; b->irq_dirty = true; return; }
+    if (off == 0x70) { b->i_stat &= v; b->irq_dirty = true; b->istat_writes++; return; }
     if (off == 0x74) { b->i_mask = v & 0x7FF; b->irq_dirty = true; return; }
     if (off >= 0x80 && off < 0x100) { dma_write(b, (off - 0x80) & ~3u, v); return; }
     if (off >= 0x100 && off < 0x130) { timer_write(b, (off - 0x100) & ~3u, v); return; }
-    if (off >= 0x800 && off < 0x804) return;   /* CD-ROM (stub) */
+    if (off >= 0x800 && off < 0x804) { cdrom_write(off - 0x800, (uint8_t)v); return; }
     if (off == 0x810) { gpu_gp0(v); return; }
     if (off == 0x814) { gpu_gp1(v); return; }
     if (off >= 0x820 && off < 0x828) return;   /* MDEC (stub) */

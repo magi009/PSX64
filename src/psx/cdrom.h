@@ -28,6 +28,10 @@ void    cdrom_write(uint32_t reg, uint8_t v);
 void    cdrom_tick(struct psx_bus *b, uint32_t cycles);
 uint32_t cdrom_dma_read(void);
 
+/* Registro de depuración (opcional) */
+typedef void (*cd_log_fn)(const char *fmt, ...);
+void cdrom_set_log(cd_log_fn fn);
+
 /* Estadísticas */
 uint32_t cdrom_sectors_read(void);
 uint32_t cdrom_commands(void);

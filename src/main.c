@@ -3,6 +3,8 @@
  *
  * Archivos en la microSD:
  *   sd:/psx/bios.bin    BIOS de PS1 (512 KB, volcada de tu consola)
+ *   sd:/psx/disc.bin    (opcional) imagen de disco cruda (2352 bytes/sector)
+ *   sd:/psx/disc.iso    (opcional) imagen de disco ISO (2048 bytes/sector)
  *   sd:/psx/test.exe    (opcional) PS-X EXE que se carga al llegar al shell
  *
  * Controles: START = reiniciar, Z = pausar/continuar,
@@ -19,6 +21,7 @@
 #include "psx/bus.h"
 #include "psx/gpu.h"
 #include "psx/dynarec.h"
+#include "psx/cdrom.h"
 #include "gpu_rdp.h"
 
 #define PSX_CPU_HZ       33868800u
@@ -96,6 +99,35 @@ static const char *bios_paths[] = {
     "sd:/psx/scph7001.bin", "sd:/psx/scph5502.bin", "sd:/psx/scph1002.bin",
 };
 
+/* ---------- Disco desde la microSD ---------- */
+static FILE *disc;
+static bool disc_raw;
+
+static bool disc_read(void *user, uint32_t lba, uint8_t *out)
+{
+    (void)user;
+    long sz = disc_raw ? 2352 : 2048;
+    if (fseek(disc, (long)lba * sz, SEEK_SET)) return false;
+    return fread(out, 1, (size_t)sz, disc) == (size_t)sz;
+}
+
+static void open_disc(void)
+{
+    static const struct { const char *path; bool raw; } cand[] = {
+        { "sd:/psx/disc.bin", true }, { "sd:/psx/disc.iso", false },
+    };
+    for (size_t i = 0; i < sizeof(cand) / sizeof(cand[0]); i++) {
+        FILE *f = fopen(cand[i].path, "rb");
+        if (!f) continue;
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        disc = f;
+        disc_raw = cand[i].raw;
+        cdrom_set_disc(disc_read, NULL, disc_raw, (uint32_t)(n / (disc_raw ? 2352 : 2048)));
+        return;
+    }
+}
+
 static psx_bus_t bus;
 static psx_cpu_t cpu;
 static dr_t *dr;
@@ -160,9 +192,10 @@ static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
     char line[80];
     graphics_set_color(0xFFFFFFFF, 0);
     graphics_draw_box(fb, 0, 0, SCREEN_W, 10, graphics_make_color(0, 0, 0, 255));
-    snprintf(line, sizeof(line), "%s %s %lu%% GP0 %lu%s",
+    snprintf(line, sizeof(line), "%s %s %lu%% %s%lu%s",
              (dr && use_dr) ? "RECOMP" : "INTERP", gpu_hw_target() ? "RDP" : "SW",
-             (unsigned long)speed_pct, (unsigned long)gpu_gp0_count(), paused ? " PAUSA" : "");
+             (unsigned long)speed_pct, disc ? "CD " : "SIN CD ",
+             (unsigned long)cdrom_sectors_read(), paused ? " PAUSA" : "");
     graphics_draw_text(fb, 2, 1, line);
     if (overlay == 2) {
         graphics_draw_box(fb, 0, SCREEN_H - 8 * TTY_LINES - 2, SCREEN_W, 8 * TTY_LINES + 2,
@@ -203,6 +236,8 @@ int main(void)
 
     dr = malloc(sizeof(dr_t));
     if (dr && !dr_init(dr, &cpu)) { free(dr); dr = NULL; }
+
+    open_disc();
 
     uint32_t exe_size = 0;
     uint8_t *exe = load_file("sd:/psx/test.exe", &exe_size);

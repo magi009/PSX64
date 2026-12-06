@@ -445,6 +445,19 @@ static int bios_test(const char *bios_path, const char *exe_path, uint32_t mcycl
             if (engine) dr_run(dr, 1000000); else psx_cpu_run(&cpu, 1000000);
         }
         gp0[engine] = gpu_gp0_count();
+        if (getenv("DR_DUMP")) {
+            char path[256];
+            snprintf(path, sizeof(path), "%s_%s.ppm", getenv("DR_DUMP"), engine ? "dynarec" : "interp");
+            FILE *f = fopen(path, "wb");
+            gpu_display_t d; gpu_get_display(&d);
+            fprintf(f, "P6\n%d %d\n255\n", d.w, d.h);
+            for (int y = 0; y < d.h; y++) for (int x = 0; x < d.w; x++) {
+                uint16_t c = gpu_vram()[((d.y + y) & 511) * VRAM_W + ((d.x + x) & 1023)];
+                uint8_t rgb[3] = { (uint8_t)((c & 31) << 3), (uint8_t)(((c >> 5) & 31) << 3), (uint8_t)(((c >> 10) & 31) << 3) };
+                fwrite(rgb, 1, 3, f);
+            }
+            fclose(f);
+        }
         vsum[engine] = 2166136261u;
         for (int i = 0; i < VRAM_W * VRAM_H; i++) vsum[engine] = (vsum[engine] ^ gpu_vram()[i]) * 16777619u;
         memset(gpu_vram(), 0, VRAM_W * VRAM_H * 2);
@@ -460,6 +473,10 @@ static int bios_test(const char *bios_path, const char *exe_path, uint32_t mcycl
     printf("--- TTY intérprete ---\n%s\n--- TTY dynarec ---\n%s\n", tty_buf[0], tty_buf[1]);
     printf("GP0: intérprete %u, dynarec %u\n", gp0[0], gp0[1]);
     printf("VRAM: intérprete %08X, dynarec %08X\n", vsum[0], vsum[1]);
+    /* Se compara en un punto (100 M ciclos, intro) donde la imagen no depende
+     * del instante exacto de las interrupciones: más adelante el menú anima
+     * colores según el tiempo y ambos motores pueden detenerse en cuadros
+     * distintos. */
     int bad = strcmp(tty_buf[0], tty_buf[1]) != 0 || vsum[0] != vsum[1];
     printf("BIOS: %s\n", bad ? "FALLA (salida distinta)" : "OK (misma salida)");
     free(bios); free(exe);
@@ -475,6 +492,6 @@ int main(int argc, char **argv)
     int dbad = differential(argc > 3 ? atoi(argv[3]) : 3000);
     printf("Diferencial: %s\n", dbad ? "FALLA" : "OK (programas aleatorios idénticos)");
     bad += dbad;
-    if (argc > 1) bad += bios_test(argv[1], argc > 2 && strcmp(argv[2], "-") ? argv[2] : NULL, 300);
+    if (argc > 1) bad += bios_test(argv[1], argc > 2 && strcmp(argv[2], "-") ? argv[2] : NULL, 100);
     return bad ? 1 : 0;
 }

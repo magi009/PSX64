@@ -7,14 +7,12 @@ y corre sobre el CPU del N64 (o del Analogue 3D, que lo reproduce en FPGA).
 
 | Componente | Estado |
 |---|---|
-| CPU R3000A: intérprete exacto + recompilador dinámico a código N64 | ✅ (51% de velocidad en Analogue 3D con la BIOS) |
-| Mapa de memoria, interrupciones, timers, DMA | ✅ básico |
-| GPU por software (polígonos, texturas, transparencias, VRAM) | ✅ dibuja la intro de Sony |
-| Carga de BIOS y PS-X EXE desde la microSD | ✅ |
-| GTE (COP2) | ⏳ etapa 4 |
-| CD-ROM, controles, SPU | ⏳ siguientes etapas |
-
-Todavía **no corre juegos**: falta el CD-ROM, los controles y el GTE.
+| CPU R3000A: intérprete exacto + recompilador dinámico a código N64 | ✅ 51% de velocidad con la BIOS en Analogue 3D |
+| GPU: software + aceleración con el RDP de la N64 | ✅ intro de Sony completa, menú de la BIOS |
+| CD-ROM: comandos, interrupciones, lectura de sectores, DMA | ✅ la BIOS arranca un disco (.bin/.iso) hasta ejecutar su programa |
+| Mapa de memoria, interrupciones, timers, DMA | ✅ |
+| GTE (COP2) | ⏳ siguiente etapa (necesario para juegos 3D) |
+| Controles, tarjeta de memoria, SPU (sonido) | ⏳ |
 
 ## 1. Probar en el PC (recomendado primero)
 
@@ -26,6 +24,7 @@ make -f Makefile.host                    # compila psx_host
 ./psx_host bios.bin                      # arranca la BIOS, muestra el TTY
 ./psx_host bios.bin prueba.exe 500       # corre un EXE (500 M instrucciones)
 ./psx_host bios.bin - 300 captura         # guarda captura_pantalla.ppm y captura_vram.ppm
+./psx_host bios.bin - 1500 - disco.bin    # arranca una imagen de disco
 ```
 
 ## 2. Compilar para el N64
@@ -45,9 +44,19 @@ make -f Makefile.host                    # compila psx_host
 
 ```
 /psx/bios.bin     BIOS de PS1, 512 KB (también acepta scph1001.bin, scph5501.bin, scph7001.bin...)
+/psx/disc.bin     (opcional) imagen de disco cruda, 2352 bytes por sector (o disc.iso, 2048)
 /psx/test.exe     (opcional) un PS-X EXE que se carga al llegar al shell
 psx64.z64         la ROM, donde quieras
 ```
+
+Por ahora se lee un solo archivo .bin (la pista de datos). Si tu copia
+tiene varios .bin (pistas de audio aparte), usa el de la pista 1.
+
+**Disco de prueba:** GitHub Actions genera `disco_prueba.bin`, una imagen de
+CD con `hola.exe` dentro. Cópiala como `/psx/disc.bin`: la BIOS la arranca
+como si fuera un juego y aparece "Hola desde PSX64!" (con L se ve el texto).
+También se puede generar a mano:
+`python3 tools/mkhola.py hola.exe && python3 tools/mkdisc.py hola.exe disco.bin`
 
 La BIOS tiene derechos de autor: usa un volcado de **tu propia** consola.
 
@@ -57,6 +66,7 @@ Abre `psx64.z64` desde el menú del SummerCart64.
 
 - **START**: reiniciar  **Z**: pausar/continuar
 - **R**: recompilador / intérprete  **L**: información en pantalla
+- **C-abajo**: dibujo con el RDP / por software
 - Arriba: motor, velocidad real respecto a una PS1 y comandos de GPU.
 - Con el SC64 conectado por USB, `sc64deployer debug` muestra el mismo TTY
   en el PC (más cómodo para leer logs largos).
