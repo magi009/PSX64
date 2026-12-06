@@ -307,7 +307,7 @@ static uint32_t io_read(psx_bus_t *b, uint32_t pa, int size)
         return 0;
     }
     if (off == 0x60) return b->ram_size;
-    if (off == 0x70) return b->i_stat;
+    if (off == 0x70) { sio_poll(); return b->i_stat; }
     if (off == 0x74) return b->i_mask;
     if (off >= 0x80 && off < 0x100) return dma_read(b, (off - 0x80) & ~3u);
     if (off >= 0x100 && off < 0x130) return timer_read(b, (off - 0x100) & ~3u);

@@ -21,6 +21,7 @@
 #include "../src/psx/cpu.h"
 #include "../src/psx/bus.h"
 #include "../src/psx/dynarec.h"
+#include "../src/psx/sio.h"
 #include "../src/psx/gpu.h"
 
 /* ------------------------------------------------------------------ */
@@ -454,7 +455,19 @@ static int bios_test(const char *bios_path, const char *exe_path, uint32_t mcycl
         tty_which = engine;
         sim_insns = 0;
         if (engine) setup_dr();
+        /* DR_PRESS="down@a-b,cross@c-d" en millones de ciclos */
+        const char *press = getenv("DR_PRESS");
         for (uint32_t i = 0; i < mcycles; i++) {
+            uint16_t pr = 0;
+            if (press) {
+                char buf[256]; strncpy(buf, press, 255); buf[255] = 0;
+                for (char *t = strtok(buf, ","); t; t = strtok(NULL, ",")) {
+                    char n[16]; unsigned a, b2;
+                    if (sscanf(t, "%15[a-z]@%u-%u", n, &a, &b2) == 3 && i >= a && i < b2)
+                        pr |= !strcmp(n, "down") ? PAD_DOWN : !strcmp(n, "cross") ? PAD_CROSS : 0;
+                }
+            }
+            sio_set_pad(0, true, pr);
             if (engine) dr_run(dr, 1000000); else psx_cpu_run(&cpu, 1000000);
         }
         gp0[engine] = gpu_gp0_count();
@@ -505,6 +518,7 @@ int main(int argc, char **argv)
     int dbad = differential(argc > 3 ? atoi(argv[3]) : 3000);
     printf("Diferencial: %s\n", dbad ? "FALLA" : "OK (programas aleatorios idénticos)");
     bad += dbad;
-    if (argc > 1) bad += bios_test(argv[1], argc > 2 && strcmp(argv[2], "-") ? argv[2] : NULL, 100);
+    if (argc > 1) bad += bios_test(argv[1], argc > 2 && strcmp(argv[2], "-") ? argv[2] : NULL,
+                                getenv("DR_MCYC") ? (uint32_t)atoi(getenv("DR_MCYC")) : 100);
     return bad ? 1 : 0;
 }

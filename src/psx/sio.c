@@ -18,6 +18,13 @@
 #include <string.h>
 
 #define ACK_DELAY 338
+/* Ciclos que se adelanta el reloj del mando cada vez que el programa consulta
+ * el estado (SIO o I_STAT). Las rutinas de la BIOS esperan el /ACK con un
+ * bucle de sólo ~80 vueltas; con el recompilador el tiempo emulado avanza a
+ * saltos entre bloques y el /ACK no llegaría a tiempo. Una vuelta de esos
+ * bucles cuesta unos 40-60 ciclos reales, así que esto sólo adelanta lo que
+ * el programa ya está esperando. */
+#define POLL_CYCLES 48
 
 static struct {
     uint16_t mode, ctrl, baud;
@@ -34,6 +41,7 @@ static struct {
     bool irq;
 
     int phase;            /* -1 = sin dispositivo hasta deseleccionar */
+    psx_bus_t *bus;
 
     bool connected[2];
     uint16_t buttons[2];  /* lógica negativa, como los envía el mando */
@@ -93,6 +101,7 @@ uint32_t sio_read(uint32_t off, int size)
         return v;
     }
     case 0x4: case 0x5: case 0x6: case 0x7: {
+        sio_poll();
         uint32_t st = 1;                        /* TX listo */
         if (s.rx_full) st |= 1u << 1;
         if (!s.busy) st |= 1u << 2;             /* TX terminado */
@@ -141,6 +150,7 @@ void sio_write(uint32_t off, uint32_t v, int size)
 
 void sio_tick(psx_bus_t *b, uint32_t cycles)
 {
+    s.bus = b;
     if (s.busy) {
         s.xfer_timer -= (int32_t)cycles;
         if (s.xfer_timer <= 0) {
@@ -161,4 +171,9 @@ void sio_tick(psx_bus_t *b, uint32_t cycles)
             }
         }
     }
+}
+
+void sio_poll(void)
+{
+    if (s.bus && (s.busy || s.ack_timer > 0)) sio_tick(s.bus, POLL_CYCLES);
 }

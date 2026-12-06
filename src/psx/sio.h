@@ -22,6 +22,8 @@ void     sio_reset(void);
 uint32_t sio_read(uint32_t off, int size);
 void     sio_write(uint32_t off, uint32_t v, int size);
 void     sio_tick(struct psx_bus *b, uint32_t cycles);
+/* El programa está consultando un estado: adelanta un poco el reloj del mando */
+void     sio_poll(void);
 
 /* pressed: máscara de botones PAD_* pulsados (lógica positiva) */
 void     sio_set_pad(int port, bool connected, uint16_t pressed);
