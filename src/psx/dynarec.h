@@ -17,10 +17,10 @@
 #include <stdbool.h>
 #include "cpu.h"
 
-#define DR_CODE_SIZE     (1280u * 1024u)
+#define DR_CODE_SIZE     (1024u * 1024u)
 #define DR_HASH_BITS     14
 #define DR_HASH_SIZE     (1u << DR_HASH_BITS)
-#define DR_MAX_BLOCKS    12288
+#define DR_MAX_BLOCKS    8192
 #define DR_MAX_INSNS     64
 #define DR_NUM_PAGES     (PSX_RAM_SIZE >> PSX_CODE_PAGE_SHIFT)
 #define DR_SLICE         1024u   /* ciclos PS1 máximos por entrada al código */
@@ -43,7 +43,7 @@ typedef struct {
     int32_t  link_head;   /* enlaces directos que llegan a este bloque */
 } dr_block_t;
 
-#define DR_MAX_LINKS 16384
+#define DR_MAX_LINKS 12288
 typedef struct {
     uint32_t site_off;    /* byte del salto 'j' dentro del buffer de código */
     uint32_t target_pc;   /* pc PS1 de destino */

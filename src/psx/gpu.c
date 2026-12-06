@@ -307,6 +307,9 @@ static tc_entry_t *tc_find(const texinfo_t *t, int variant)
     for (int i = 0; i < TC_ENTRIES; i++)
         if (!victim || (tc[i].texels && tc[i].lru < victim->lru)) victim = tc[i].texels ? &tc[i] : victim;
     if (!victim || !victim->texels) { gpu_tex_stat[GPU_TEX_NOMEM]++; return NULL; }
+    /* el RDP lee las texturas de la RAM más tarde: antes de reutilizar una
+     * página en uso hay que esperar a que termine lo ya encargado */
+    if (victim->used) gpu_hw_sync();
     victim->used = true;
     victim->key = key;
     victim->tw = tw;

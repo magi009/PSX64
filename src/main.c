@@ -292,7 +292,7 @@ static void on_vi(void) { vi_count++; }
 
 /* Reparto del tiempo (%): CPU PS1, GPU PS1 (comandos), vídeo (presentar) */
 static uint32_t prof_cpu, prof_gpu, prof_vid;
-static int tex_pages;
+static int tex_pages, heap_free_kb;
 static uint32_t tex_win[GPU_TEX_STATS];   /* por intervalo de medida */
 
 static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
@@ -316,7 +316,7 @@ static void draw_overlay(surface_t *fb, uint32_t speed_pct, bool paused)
              (unsigned long)prof_cpu, (unsigned long)prof_gpu, (unsigned long)prof_vid);
     graphics_draw_text(fb, 2, 11, line);
     graphics_draw_box(fb, 0, 20, SCREEN_W, 10, graphics_make_color(0, 0, 0, 255));
-    snprintf(line, sizeof(line), "TEX%d HW%lu MEM%lu MASK%lu BIG%lu FUERA%lu", tex_pages,
+    snprintf(line, sizeof(line), "TEX%d L%dK HW%lu MEM%lu MASK%lu BIG%lu FUERA%lu", tex_pages, heap_free_kb,
              (unsigned long)tex_win[GPU_TEX_HW], (unsigned long)tex_win[GPU_TEX_NOMEM],
              (unsigned long)tex_win[GPU_TEX_MASK], (unsigned long)tex_win[GPU_TEX_BIG],
              (unsigned long)tex_win[GPU_TEX_RANGE]);
@@ -334,7 +334,7 @@ int main(void)
 {
     debug_init_isviewer();
     debug_init_usblog();
-    display_init(RESOLUTION_320x240, DEPTH_16_BPP, 3, GAMMA_NONE, FILTERS_RESAMPLE);
+    display_init(RESOLUTION_320x240, DEPTH_16_BPP, 2, GAMMA_NONE, FILTERS_RESAMPLE);
     register_VI_handler(on_vi);
     rdpq_init();
     joypad_init();
@@ -366,10 +366,12 @@ int main(void)
     if (rdp_ok) {
         heap_stats_t hs;
         sys_get_heap_stats(&hs);
-        long spare = (long)hs.total - (long)hs.used - 512 * 1024;
+        long spare = (long)hs.total - (long)hs.used - 256 * 1024;
         int pages = spare > 0 ? (int)(spare / (256 * 256 * 2)) : 0;
         if (pages < 1) pages = 1;
         tex_pages = gpu_tex_cache_init(pages);
+        sys_get_heap_stats(&hs);
+        heap_free_kb = (hs.total - hs.used) / 1024;
     }
 
     scan_discs();
