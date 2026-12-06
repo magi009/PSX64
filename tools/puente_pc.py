@@ -123,9 +123,9 @@ class SC64:
             ident, cid = head[:3], head[3:4]
             (length,) = struct.unpack(">I", head[4:8])
             data = self._read_exact(length) if length else b""
-            if ident in (b"RSP", b"ERR"):
+            if ident in (b"CMP", b"RSP", b"ERR"):
                 with self.resp_cv:
-                    self.responses.append((ident == b"RSP", cid, data))
+                    self.responses.append((ident != b"ERR", cid, data))
                     self.resp_cv.notify_all()
             elif ident == b"PKT" and cid == b"U" and len(data) >= 4:
                 dtype = data[0]
@@ -188,7 +188,7 @@ def probe(dev, verbose=False):
                 # recorrer paquetes completos: RSP/ERR/PKT + id + longitud + datos
                 while len(raw) >= 8:
                     ident, cid = bytes(raw[:3]), bytes(raw[3:4])
-                    if ident not in (b"RSP", b"ERR", b"PKT"):
+                    if ident not in (b"CMP", b"RSP", b"ERR", b"PKT"):
                         break
                     ln = int.from_bytes(raw[4:8], "big")
                     if ln > 1 << 20 or len(raw) < 8 + ln:
@@ -199,14 +199,14 @@ def probe(dev, verbose=False):
                         continue
                     found = pkt
                     break
-                if raw and raw[:3] not in (b"RSP", b"ERR", b"PKT"):
+                if raw and raw[:3] not in (b"CMP", b"RSP", b"ERR", b"PKT"):
                     break   # basura: no es el protocolo
         finally:
             s.close()
         if log:
             shown = found if found is not None else bytes(raw)
             log(f"  respuesta: {shown[:24].hex(' ') or '(nada)'}  (avisos de la consola saltados: {skipped})")
-        if found and found[:4] == b"RSPv" and found[8:12] == b"SCv2":
+        if found and found[:3] in (b"CMP", b"RSP") and found[3:4] == b"v" and found[8:12] == b"SCv2":
             try:
                 return SC64(dev, strat), "OK"
             except Exception as e:
