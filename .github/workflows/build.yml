@@ -16,20 +16,24 @@ jobs:
 
   rom:
     runs-on: ubuntu-latest
-    container: ghcr.io/dragonminded/libdragon:preview
+    env:
+      N64_INST: /opt/libdragon
     steps:
       - uses: actions/checkout@v4
 
+      - name: Instalar toolchain N64
+        run: |
+          wget -q https://github.com/DragonMinded/libdragon/releases/download/toolchain-continuous-prerelease/gcc-toolchain-mips64-x86_64.deb
+          sudo apt-get install -y ./gcc-toolchain-mips64-x86_64.deb
+          sudo chown -R "$USER" "$N64_INST"
+
       - name: Instalar libdragon (rama preview)
         run: |
-          export N64_INST=${N64_INST:-/n64_toolchain}
           git clone --depth 1 -b preview https://github.com/DragonMinded/libdragon /tmp/libdragon
           make -C /tmp/libdragon -j"$(nproc)" install tools-install
 
       - name: Compilar psx64.z64
-        run: |
-          export N64_INST=${N64_INST:-/n64_toolchain}
-          make -j"$(nproc)"
+        run: make -j"$(nproc)"
 
       - uses: actions/upload-artifact@v4
         with:
