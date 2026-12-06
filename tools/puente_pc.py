@@ -38,10 +38,50 @@ MAGIC = 0x50535842  # 'PSXB'
 FTDI_VID = 0x0403
 
 
+def wait_dsr(s, level, limit=1.0):
+    t = time.time()
+    while s.dsr != level:
+        if time.time() - t > limit:
+            return False
+        time.sleep(0.001)
+    return True
+
+
+def open_port(port, strategy, log=None):
+    """Abre el puerto y deja el SC64 listo para comandos según la estrategia."""
+    s = serial.Serial(port, baudrate=115200, timeout=0.2, write_timeout=5, rtscts=False, dsrdtr=False)
+    if log:
+        log(f"  abierto; DTR={s.dtr} RTS={s.rts} DSR={s.dsr}")
+    if strategy in ("reset", "reset_rts", "reset_lento"):
+        if strategy == "reset_rts":
+            s.rts = False
+        if strategy == "reset_lento":
+            s.dtr = False
+            time.sleep(0.1)
+        s.dtr = True
+        ok1 = wait_dsr(s, True)
+        if strategy == "reset_lento":
+            time.sleep(0.1)
+        s.reset_input_buffer()
+        s.reset_output_buffer()
+        s.dtr = False
+        ok2 = wait_dsr(s, False)
+        if strategy == "reset_lento":
+            time.sleep(0.1)
+        if log:
+            log(f"  reinicio: DSR alto {'si' if ok1 else 'NO'}, DSR bajo {'si' if ok2 else 'NO'}")
+    else:
+        s.reset_input_buffer()
+    return s
+
+
+STRATEGIES = ("reset", "reset_rts", "reset_lento", "sin_reset")
+
+
 class SC64:
-    def __init__(self, port):
-        self.ser = serial.Serial(port, baudrate=115200, timeout=0.5, write_timeout=5)
-        self._reset()
+    def __init__(self, port, strategy="reset"):
+        self.ser = open_port(port, strategy)
+        self.ser.timeout = 0.5
         self.lock = threading.Lock()
         self.responses = []
         self.resp_cv = threading.Condition()
@@ -126,29 +166,65 @@ class SC64:
             pass
 
 
-def probe(dev):
-    """Intenta identificar un SummerCart64; devuelve (sc, mensaje)."""
-    try:
-        sc = SC64(dev)
-    except Exception as e:
-        return None, f"no se pudo abrir: {e}"
-    ok, d = sc.call(b"v")
-    if ok and d[:4] == b"SCv2":
-        return sc, "OK"
-    sc.close()
-    if ok is None:
-        return None, "no respondió (¿firmware del SummerCart64 antiguo? Actualízalo con sc64deployer)"
-    return None, f"respuesta inesperada: {d!r}"
+def probe(dev, verbose=False):
+    """Prueba varias formas de conectar; devuelve (sc, mensaje)."""
+    log = print if verbose else None
+    errors = []
+    for strat in STRATEGIES:
+        if log:
+            log(f"{dev}, estrategia '{strat}':")
+        try:
+            s = open_port(dev, strat, log)
+        except Exception as e:
+            return None, f"no se pudo abrir: {e}"
+        try:
+            s.write(b"CMDv" + bytes(8))
+            raw = bytearray()
+            found = None
+            skipped = 0
+            t = time.time()
+            while time.time() - t < 1.5 and found is None:
+                raw += s.read(64)
+                # recorrer paquetes completos: RSP/ERR/PKT + id + longitud + datos
+                while len(raw) >= 8:
+                    ident, cid = bytes(raw[:3]), bytes(raw[3:4])
+                    if ident not in (b"RSP", b"ERR", b"PKT"):
+                        break
+                    ln = int.from_bytes(raw[4:8], "big")
+                    if ln > 1 << 20 or len(raw) < 8 + ln:
+                        break
+                    pkt, raw = bytes(raw[:8 + ln]), raw[8 + ln:]
+                    if ident == b"PKT":
+                        skipped += 1
+                        continue
+                    found = pkt
+                    break
+                if raw and raw[:3] not in (b"RSP", b"ERR", b"PKT"):
+                    break   # basura: no es el protocolo
+        finally:
+            s.close()
+        if log:
+            shown = found if found is not None else bytes(raw)
+            log(f"  respuesta: {shown[:24].hex(' ') or '(nada)'}  (avisos de la consola saltados: {skipped})")
+        if found and found[:4] == b"RSPv" and found[8:12] == b"SCv2":
+            try:
+                return SC64(dev, strat), "OK"
+            except Exception as e:
+                return None, f"se identificó, pero no se pudo reabrir: {e}"
+        raw = found if found is not None else raw
+        errors.append(f"{strat}: {bytes(raw).hex(' ') or 'nada'}")
+        time.sleep(0.2)
+    return None, "no respondió con ninguna estrategia (" + "; ".join(errors) + "). Usa --diag y mándame la salida"
 
 
-def find_port():
+def find_port(verbose=False):
     cands = []
     for p in serial.tools.list_ports.comports():
         desc = f"{p.description} {p.serial_number or ''} {p.product or ''}"
         if p.vid == FTDI_VID or "SC64" in desc.upper():
             cands.append(p.device)
     for dev in cands:
-        sc, msg = probe(dev)
+        sc, msg = probe(dev, verbose)
         if sc:
             return sc, dev
         print(f"{dev}: {msg}")
@@ -202,6 +278,7 @@ def main():
     ap = argparse.ArgumentParser(description="Puente PSX64: prueba de velocidad")
     ap.add_argument("--puerto", help="puerto serie del SummerCart64 (p. ej. COM5)")
     ap.add_argument("--listar", action="store_true", help="mostrar puertos serie")
+    ap.add_argument("--diag", action="store_true", help="mostrar el detalle de la conexión con el SC64")
     ap.add_argument("--max", action="store_true", help="mandar lo más rápido posible (sin límite de 60/s)")
     args = ap.parse_args()
 
@@ -211,13 +288,13 @@ def main():
         return
 
     if args.puerto:
-        sc, msg = probe(args.puerto)
+        sc, msg = probe(args.puerto, args.diag)
         if not sc:
             print(f"{args.puerto}: {msg}")
             return
         dev = args.puerto
     else:
-        sc, dev = find_port()
+        sc, dev = find_port(args.diag)
         if not sc:
             print("No encontré el SummerCart64.\n")
             ports = list(serial.tools.list_ports.comports())
