@@ -15,3 +15,5 @@ tools/__pycache__/
 tools/puente_error.txt
 tools/puente_registro.txt
 tools/puente_registro.txt.viejo
+dr_tests
+gte_tests
