@@ -1296,6 +1296,7 @@ class Streamer:
                 item, self.latest = self.latest, None
             if item is None:
                 continue
+            t_prep = time.perf_counter()
             try:
                 if item[0] == "raw":
                     img, bits = process(item[1], self.cfg)
@@ -1309,11 +1310,15 @@ class Streamer:
                     print(f"(imagen descartada x{self.bad}: {e})")
                 continue
             self.bad = 0
+            self.prep_t = getattr(self, "prep_t", 0.0) + time.perf_counter() - t_prep
+            self.prep_n = getattr(self, "prep_n", 0) + 1
+            t_send = time.perf_counter()
             n = self.n
             self.sc.send(b"M", SLOT0 + (n % NSLOTS) * SLOT_SIZE, len(payload), payload)
             self.sc.send(b"M", HDR, 32, struct.pack(">IIIIIIII", MAGIC, n, w, h, fmt,
                                                      int(self.cfg["filtro"]), self.aud_wp, 0))
             self.sc.drop_responses()
+            self.send_t = getattr(self, "send_t", 0.0) + time.perf_counter() - t_send
             self.sent_at[n] = time.perf_counter()
             self.sent_at.pop(n - 64, None)
             self.sent += 1
@@ -1709,9 +1714,14 @@ def play(path, resume, cfg, streamer, state, quit_ev, done_ev, bios, args):
                 sent, nbytes, dropped = streamer.take_stats()
                 lat = (state["lat_sum"] / state["lat_n"] * 1000) if state["lat_n"] else 0
                 state["lat_sum"], state["lat_n"] = 0.0, 0
+                pn = max(1, getattr(streamer, "prep_n", 0))
+                prep = getattr(streamer, "prep_t", 0.0) / pn * 1000
+                usb = getattr(streamer, "send_t", 0.0) / pn * 1000
+                streamer.prep_t = streamer.send_t = 0.0
+                streamer.prep_n = 0
                 print(f"juego {emu / dt:5.1f}/s | enviadas {sent / dt:5.1f}/s | consola {state['fps']:3d}/s | "
-                      f"USB {nbytes / dt / 1e6:4.1f} MB/s | saltadas {dropped:3d} | retraso {lat:5.1f} ms | "
-                      f"mando: {describe_buttons(state['buttons'])}")
+                      f"USB {nbytes / dt / 1e6:4.1f} MB/s | preparar {prep:4.1f} ms | enviar {usb:4.1f} ms | "
+                      f"saltadas {dropped:3d} | retraso {lat:5.1f} ms | mando: {describe_buttons(state['buttons'])}")
                 emu = 0
                 t_stat = t
     except KeyboardInterrupt:

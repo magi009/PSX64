@@ -137,7 +137,7 @@ static bool draw_frame(surface_t *fb, uint32_t slot, uint32_t w, uint32_t h, uin
  *  - si se acaba el sonido, la última muestra baja suave a cero (sin "clic"). */
 #define FIFO_FRAMES 32768u                         /* potencia de 2, ~740 ms */
 #define MS_FRAMES(ms) (44100u * (ms) / 1000u)
-#define TARGET   MS_FRAMES(50)
+#define TARGET   MS_FRAMES(70)
 #define TOO_MUCH MS_FRAMES(300)
 static uint32_t *fifo;
 static volatile uint32_t fifo_rd, fifo_wr;                /* contadores en muestras estéreo */
@@ -145,7 +145,7 @@ static uint32_t aud_rp;                           /* bytes leídos del anillo de
 static bool aud_synced, aud_playing;
 static uint8_t *aud_tmp;
 static int16_t last_l, last_r;
-static uint32_t aud_underruns;
+static uint32_t aud_underruns, aud_restarts;
 
 static inline uint32_t fifo_fill(void) { return fifo_wr - fifo_rd; }
 
@@ -185,8 +185,11 @@ static inline uint32_t fifo_at(uint32_t i) { return fifo[(fifo_rd + i) & (FIFO_F
  * siguiente bloque: así el sonido no depende de cuánto tarde el bucle principal
  * en traer la imagen o en esperar al RDP. Antes, si el bucle se retrasaba más
  * de ~20 ms, el chip de audio se quedaba sin datos y se oía "sucio". */
+static volatile uint32_t aud_calls;               /* cuántas veces pidió sonido el chip */
+
 static void audio_fill(short *out, size_t nsamples)
 {
+    aud_calls++;
     uint32_t *buf = (uint32_t *)out;              /* L<<16 | R, igual que en la cola */
     uint32_t n = (uint32_t)nsamples;
     uint32_t have = fifo_fill();
@@ -194,11 +197,13 @@ static void audio_fill(short *out, size_t nsamples)
 
     if (aud_playing && have >= n + 4) {
         /* ajuste fino del reloj: tomar n-2 .. n+2 muestras de la cola */
-        uint32_t take = n;
-        if (have > TARGET + MS_FRAMES(10)) take++;
-        if (have > TARGET + MS_FRAMES(40)) take++;
-        if (have < TARGET - MS_FRAMES(10)) take--;
-        if (have < TARGET - MS_FRAMES(25)) take--;
+        /* proporcional: hasta ±1% de velocidad (inaudible) según lo lejos del objetivo */
+        int32_t diff = (int32_t)have - (int32_t)TARGET;
+        int32_t adj = diff / (int32_t)MS_FRAMES(3);
+        int32_t lim = (int32_t)n / 100;
+        if (adj > lim) adj = lim;
+        if (adj < -lim) adj = -lim;
+        uint32_t take = (uint32_t)((int32_t)n + adj);
         uint32_t pos = 0, step = (take << 16) / n;   /* 16.16 */
         for (uint32_t i = 0; i < n; i++, pos += step)
             buf[i] = fifo_at(pos >> 16);
@@ -227,7 +232,14 @@ static void audio_fill(short *out, size_t nsamples)
     }
 }
 
-static void audio_feed(void) { /* ya no hace falta: lo hace audio_fill solo */ }
+/* Por si el chip de audio se parara: si en medio segundo no pidió nada, se arranca otra vez. */
+static void audio_feed(void)
+{
+    static uint32_t seen, t0;
+    uint32_t now = get_ticks_ms();
+    if (aud_calls != seen) { seen = aud_calls; t0 = now; return; }
+    if (now - t0 > 500) { audio_write_silence(); t0 = now; aud_restarts++; }
+}
 
 /* ------------------------------------------------------------------ */
 static void waiting_screen(bool usb_ok, bool was_streaming, uint32_t polls)
@@ -263,6 +275,8 @@ int main(void)
     fifo = malloc(FIFO_FRAMES * 4);
     aud_tmp = memalign(16, 4096);
     audio_set_buffer_callback(audio_fill);          /* el audio se alimenta solo */
+    audio_write_silence();                          /* ¡arrancar el chip de audio! sin esto nunca
+                                                       llama a audio_fill y no suena nada */
     register_VI_handler(on_vi);
     bool usb_ok = usb_initialize() && usb_getcart() == CART_SC64;
 
@@ -293,11 +307,11 @@ int main(void)
         if (hdr[0] == MAGIC && hdr[1] != last_seq) {
             uint32_t seq = hdr[1];
             snprintf(overlay_line, sizeof(overlay_line),
-                     "PUENTE %lu img/s  %lux%lu %s %s  bus %lu us  usb %lu us  audio %lu ms cortes %lu%s",
+                     "PUENTE %lu img/s  %lux%lu %s %s  bus %lu us  usb %lu us  audio %lu ms cortes %lu/%lu%s",
                      (unsigned long)fps, (unsigned long)hdr[2], (unsigned long)hdr[3],
                      hdr[4] == 1 ? "8b" : "16b", hdr[5] ? "suave" : "nitido",
                      (unsigned long)dma_us, (unsigned long)usb_us,
-                     (unsigned long)(fifo_fill() * 1000u / 44100u), (unsigned long)aud_underruns, usb_ok ? "" : " SIN USB");
+                     (unsigned long)(fifo_fill() * 1000u / 44100u), (unsigned long)aud_underruns, (unsigned long)aud_restarts, usb_ok ? "" : " SIN USB");
             surface_t *fb = display_get();
             if (!draw_frame(fb, seq % NSLOTS, hdr[2], hdr[3], hdr[4], hdr[5], &dma_us)) {
                 graphics_fill_screen(fb, 0);
