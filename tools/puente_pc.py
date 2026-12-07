@@ -712,6 +712,17 @@ class HWRenderer:
 
 class Juego:
     def __init__(self, core_path, game_path, pad, cfg, sysdir, audio_out):
+        self.lib = None
+        self.inited = self.loaded = False
+        self.hw = None
+        self.hw_destroy = None
+        try:
+            self._start(core_path, game_path, pad, cfg, sysdir, audio_out)
+        except BaseException:
+            self.close()                      # dejar el núcleo descargado para el plan B
+            raise
+
+    def _start(self, core_path, game_path, pad, cfg, sysdir, audio_out):
         self.pad = pad
         self.cfg = cfg
         self.audio_out = audio_out           # función(bytes big-endian estéreo 44100)
@@ -753,6 +764,7 @@ class Juego:
         L.retro_set_input_poll(self.cb_poll)
         L.retro_set_input_state(self.cb_state)
         L.retro_init()
+        self.inited = True
 
         info = RetroSystemInfo()
         L.retro_get_system_info(ctypes.byref(info))
@@ -771,6 +783,7 @@ class Juego:
         if not L.retro_load_game(ctypes.byref(gi)):
             extra = ("\n  El núcleo dijo: " + "\n  ".join(self.last_log[-5:])) if self.last_log else ""
             raise RuntimeError("el núcleo no pudo cargar el juego (¿falta la BIOS? ¿formato?)" + extra)
+        self.loaded = True
         av = RetroAVInfo()
         L.retro_get_system_av_info(ctypes.byref(av))
         self.fps = av.timing.fps or 60.0
@@ -820,6 +833,8 @@ class Juego:
             return v if v is not None else default
 
         k2 = k.replace("_", "").replace(".", "")
+        if "renderer" in k2 and cfg.get("_software"):         # plan B: sin OpenGL
+            return pick(first(lambda v: "software" in v))
         if "renderer" in k2:                                   # dibujar con OpenGL
             return pick(first(lambda v: "opengl" in v or v.endswith("_gl")) or first(lambda v: v == "hardware"))
         if "resolutionscale" in k2 or "internalresolution" in k2:
@@ -1063,13 +1078,18 @@ class Juego:
         self.lib.retro_run()
 
     def close(self):
+        if self.lib is None:
+            return
         try:
             if self.hw and self.hw_destroy:
                 self.hw_destroy()
-            self.lib.retro_unload_game()
-            self.lib.retro_deinit()
+            if self.loaded:
+                self.lib.retro_unload_game()
+            if self.inited:
+                self.lib.retro_deinit()
         except Exception:
             pass
+        self.loaded = self.inited = False
         if self.hw:
             self.hw.destroy()
             self.hw = None
@@ -1081,6 +1101,7 @@ class Juego:
                 _ctypes.dlclose(self.lib._handle)
         except Exception:
             pass
+        self.lib = None
 
 
 def state_path_for(game_path):
@@ -1185,6 +1206,8 @@ class Streamer:
 
     def osd(self, text, secs=2.0):
         """Mensaje corto encima del juego (por ejemplo 'Guardado')."""
+        import unicodedata
+        text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
         self.osd_text, self.osd_until = text, time.time() + secs
 
     def _draw_osd(self, img):
@@ -1407,6 +1430,7 @@ class Menu:
         self.small = _font(12)
         self.sel = self.top = 0
         self.opt_sel = 0
+        self.error, self.error_until = "", 0.0
 
     def _frame(self, title):
         img = Image.new("RGB", (MW, MH), (12, 16, 48))
@@ -1439,6 +1463,11 @@ class Menu:
         d.rectangle([0, MH - 32, MW, MH], fill=(20, 24, 70))
         d.text((8, MH - 31), "A: jugar (continua la partida)   B: desde el inicio   START: opciones   L/R: página",
                font=self.small, fill=(255, 255, 255))
+        if self.error and time.time() < self.error_until:
+            d.rectangle([0, MH - 62, MW, MH - 34], fill=(120, 20, 20))
+            d.text((8, MH - 60), self.error[:95], font=self.small, fill=(255, 255, 255))
+            d.text((8, MH - 47), "Detalle en puente_error.txt (junto a puente_pc.exe)", font=self.small,
+                   fill=(255, 200, 200))
         d.text((8, MH - 16), f"{bios}  >: partida guardada  Juego: L+R+START menu, L+R+C< guardar, L+R+C> cargar",
                font=self.small, fill=(170, 170, 220))
         return img
@@ -1527,6 +1556,42 @@ class Menu:
 # ---------------------------------------------------------------------------
 # Partida
 # ---------------------------------------------------------------------------
+def log_error(text):
+    """Guarda el detalle de un fallo en puente_error.txt (junto al programa)."""
+    try:
+        with open(os.path.join(base_dir(), "puente_error.txt"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + text.rstrip() + "\n\n")
+    except OSError:
+        pass
+
+
+def open_game(core, nucleo, path, state, cfg, sysdir, streamer, bios):
+    """Arranca el juego; si el núcleo elegido falla, prueba planes B automáticamente:
+    SwanStation sin tarjeta gráfica y, si tampoco, Beetle PSX."""
+    import traceback
+    tries = [(core, cfg, None)]
+    if nucleo == "swan":
+        tries.append((core, dict(cfg, _software=True), "SwanStation sin OpenGL"))
+        tries.append((None, cfg, "Beetle PSX"))
+    last = None
+    for c, cf, label in tries:
+        if c is None:
+            c = ensure_core(NUCLEOS["beetle"][0])
+        try:
+            j = Juego(c, path, state, cf, sysdir, streamer.add_audio)
+            if label:
+                msg = f"Falló el núcleo elegido; uso {label}"
+                print(msg + " (detalle en puente_error.txt)")
+                streamer.osd(msg, 6)
+            return j
+        except Exception as e:
+            last = e
+            detail = traceback.format_exc()
+            print(f"No arrancó ({os.path.basename(c)}): {e}")
+            log_error(f"{os.path.basename(c)} con {os.path.basename(path)}:\n{detail}")
+    raise last
+
+
 def play(path, resume, cfg, streamer, state, quit_ev, done_ev, bios, args):
     nucleo = cfg["nucleo"]
     if nucleo in ("beetle", "swan") and not bios:
@@ -1534,7 +1599,7 @@ def play(path, resume, cfg, streamer, state, quit_ev, done_ev, bios, args):
         nucleo = "pcsx"
     core = ensure_core(args.nucleo or NUCLEOS[nucleo][0]) if not args.nucleo else args.nucleo
     sysdir = prepare_system_dir(bios)
-    juego = Juego(core, path, state, cfg, sysdir, streamer.add_audio)
+    juego = open_game(core, nucleo, path, state, cfg, sysdir, streamer, bios)
     if resume and os.path.exists(juego.state_path):
         juego.run_frame()
         print("Partida guardada cargada." if juego.load_state() else "No se pudo cargar la partida guardada.")
@@ -1796,7 +1861,8 @@ def main():
                 raise
             except Exception as e:
                 print(f"Error con el juego: {e}")
-                time.sleep(2)
+                menu.error = f"No se pudo arrancar: {str(e).splitlines()[0]}"
+                menu.error_until = time.time() + 20
     except KeyboardInterrupt:
         pass
     finally:

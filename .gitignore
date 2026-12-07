@@ -12,3 +12,4 @@ tools/sistema/
 tools/puente_config.json
 tools/opciones_nucleo.txt
 tools/__pycache__/
+tools/puente_error.txt
