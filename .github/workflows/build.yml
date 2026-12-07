@@ -112,9 +112,9 @@ jobs:
           python-version: "3.12"
       - name: Crear puente_pc.exe
         run: |
-          pip install pyserial pyinstaller numpy pillow glfw
-          pyinstaller --onefile --console --collect-all glfw --name puente_pc tools/puente_pc.py
-          pyinstaller --onefile --noconsole --collect-all glfw --name puente_segundo_plano tools/puente_pc.py
+          pip install pyserial pyinstaller numpy pillow glfw sounddevice
+          pyinstaller --onefile --console --collect-all glfw --collect-all sounddevice --collect-all _sounddevice_data --name puente_pc tools/puente_pc.py
+          pyinstaller --onefile --noconsole --collect-all glfw --collect-all sounddevice --collect-all _sounddevice_data --name puente_segundo_plano tools/puente_pc.py
           mkdir paquete
           copy dist\puente_pc.exe paquete\
           copy dist\puente_segundo_plano.exe paquete\
@@ -139,6 +139,9 @@ jobs:
           cp mesa/x64/*.dll .
           ls
           timeout 300 ./puente_pc.exe --probar ./swanstation_libretro.dll disco.cue 2>&1 | grep -v "env  47\|env  17\|env  15\|env  31\|env  55\|Program binary" | head -150
+      - name: Sonido por la PC (sounddevice dentro del .exe)
+        shell: bash
+        run: ./dist/puente_pc.exe --listar-sonido < /dev/null | tee sonido.txt; grep -q PortAudio sonido.txt
       - name: Probar el puente automatico (doble clic, parar, quitar)
         shell: bash
         run: |

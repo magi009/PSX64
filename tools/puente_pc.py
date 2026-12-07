@@ -302,6 +302,10 @@ OPCIONES = [
     ("fxaa", "Suavizar bordes (FXAA)", [False, True], ["No", "Sí"], False),
     ("nitidez", "Nitidez extra", [0, 1, 2], ["No", "Poca", "Mucha"], False),
     ("filtro", "Filtro en la consola", [1, 0], ["Suave (bilineal)", "Nítido (píxeles)"], False),
+    ("salida_audio", "Sonido: por dónde sale", ["consola", "pc", "ambos"],
+     ["Consola (tele, su bocina o lo que tenga conectado)", "PC (bocinas o audífonos de la PC)",
+      "Consola y PC a la vez (la PC suena un poco antes)"], False),
+    ("dispositivo", "Sonido en la PC: aparato", ["defecto"], ["Predeterminado de Windows"], False),
     ("sonido", "Sonido: canales", ["estereo", "mono", "amplio", "invertido"],
      ["Estéreo (original)", "Mono", "Estéreo amplio (más envolvente)", "Estéreo invertido (izq./der.)"], False),
     ("tono", "Sonido: tono", ["digital", "calido", "graves", "claro"],
@@ -312,7 +316,8 @@ OPCIONES = [
 CONFIG_DEFECTO = {"nucleo": "swan", "res3d": 4, "texfiltro": "bilinear", "truecolor": True, "pgxp": True,
                   "msaa": 1, "tramado": False, "salida": "auto", "escalado": "lanczos", "fxaa": False,
                   "nitidez": 1, "filtro": 1, "colchon": 2, "envio": "rapido",
-                  "sonido": "estereo", "tono": "digital", "volumen": 100}
+                  "sonido": "estereo", "tono": "digital", "volumen": 100,
+                  "salida_audio": "consola", "dispositivo": "defecto"}
 
 
 def base_dir():
@@ -1316,6 +1321,97 @@ class AudioFX:
         return np.clip(np.rint(y), -32768, 32767).astype(np.int16)
 
 
+class PCAudio:
+    """Reproduce el sonido en un aparato de la PC (bocinas, audífonos, HDMI...)."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        self.buf = bytearray()
+        self.stream = None
+        self.dev = None
+        self.error = None
+
+    @staticmethod
+    def devices():
+        """Nombres de los aparatos de salida de sonido de la PC."""
+        try:
+            import sounddevice as sd
+            api = sd.query_hostapis(sd.default.hostapi)
+            names = []
+            for i in api["devices"]:
+                d = sd.query_devices(i)
+                if d["max_output_channels"] >= 2 and d["name"] not in names:
+                    names.append(d["name"])
+            return names
+        except Exception:
+            return []
+
+    def _callback(self, outdata, frames, t, status):
+        n = frames * 4
+        with self.lock:
+            chunk = bytes(self.buf[:n])
+            del self.buf[:n]
+        outdata[:len(chunk)] = chunk
+        if len(chunk) < n:
+            outdata[len(chunk):] = b"\0" * (n - len(chunk))
+
+    def _ensure(self):
+        want = self.cfg.get("dispositivo", "defecto")
+        if self.stream is not None and self.dev == want:
+            return True
+        self.close()
+        try:
+            import sounddevice as sd
+            device = None
+            if want != "defecto":
+                api = sd.query_hostapis(sd.default.hostapi)
+                for i in api["devices"]:
+                    if sd.query_devices(i)["name"] == want:
+                        device = i
+            self.stream = sd.RawOutputStream(samplerate=44100, channels=2, dtype="int16", device=device,
+                                             latency="low", callback=self._callback)
+            self.stream.start()
+            self.dev = want
+            print(f"Sonido en la PC: {want if want != 'defecto' else 'aparato predeterminado de Windows'}")
+            return True
+        except Exception as e:
+            if self.error != str(e):
+                print(f"No se pudo abrir el sonido en la PC: {e}")
+                self.error = str(e)
+            self.stream = None
+            return False
+
+    def feed(self, data_be):
+        if not self._ensure():
+            return
+        le = np.frombuffer(data_be, dtype=">i2").astype("<i2").tobytes()
+        with self.lock:
+            self.buf += le
+            if len(self.buf) > 44100 * 4 // 5:            # más de 200 ms: quitar lo viejo
+                del self.buf[:len(self.buf) - 44100 * 4 // 15]
+
+    def close(self):
+        if self.stream is not None:
+            try:
+                self.stream.stop()
+                self.stream.close()
+            except Exception:
+                pass
+        self.stream = None
+        with self.lock:
+            self.buf.clear()
+
+
+def setup_audio_devices():
+    """Pone en el menú de opciones los aparatos de sonido que tiene la PC."""
+    names = PCAudio.devices()
+    for i, o in enumerate(OPCIONES):
+        if o[0] == "dispositivo":
+            OPCIONES[i] = ("dispositivo", o[1], ["defecto"] + names,
+                           ["Predeterminado de Windows"] + [n[:40] for n in names], False)
+
+
 class BandEncoder:
     """Formato 2: franjas de 8 líneas; sólo se mandan las que cambiaron y cada
     una de la forma más corta (16 colores, 256 colores o 16 bits). En modo
@@ -1399,6 +1495,7 @@ class Streamer:
         self.sent_at = {}
         self.osd_text, self.osd_until = "", 0.0
         self.benc = BandEncoder()
+        self.pc = PCAudio(cfg)               # sonido por la PC (si se elige)
         self.ready = None                    # imagen ya preparada, lista para enviar
         self.key_seq = None                  # número de la última imagen completa enviada
         self.th = threading.Thread(target=self._run, daemon=True)
@@ -1437,6 +1534,13 @@ class Streamer:
             self.cv.notify_all()
 
     def add_audio(self, data):
+        where = self.cfg.get("salida_audio", "consola")
+        if where != "consola":
+            self.pc.feed(data)
+            if where == "pc":
+                data = bytes(len(data))       # la consola recibe silencio (sin cortes)
+        elif self.pc.stream is not None:
+            self.pc.close()
         with self.cv:
             self.audio += data
             if len(self.audio) > 44100:      # más de 250 ms pendientes: descartar lo viejo
@@ -1561,6 +1665,7 @@ class Streamer:
         with self.cv:
             self.stop = True
             self.cv.notify_all()
+        self.pc.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2057,7 +2162,16 @@ def main():
     ap.add_argument("--parar", action="store_true", help="parar el puente que está en segundo plano")
     ap.add_argument("--ventana", action="store_true",
                     help="usar el puente en esta ventana (con estadísticas) en vez de en segundo plano")
+    ap.add_argument("--listar-sonido", action="store_true", help="ver los aparatos de sonido de la PC")
     args = ap.parse_args()
+    if args.listar_sonido:
+        try:
+            import sounddevice as sd
+            print("PortAudio", sd.get_portaudio_version()[1])
+        except Exception as e:
+            print("sounddevice no disponible:", e)
+        print("Aparatos:", PCAudio.devices() or "(ninguno)")
+        return
     if args.probar:
         core = args.probar[0]
         if core in NUCLEOS:
@@ -2429,6 +2543,7 @@ def run_session(sc, dev, args, cfg, global_quit, done_ev):
         dirs += [os.path.join(folder, os.path.dirname(g)) for g in list_games(folder)]
         bios = find_bios(list(dict.fromkeys(dirs))[:60])
         print(f"BIOS: {bios}" if bios else "BIOS: no encontrada (pon un .bin de BIOS de PS1 en la carpeta)")
+        setup_audio_devices()
         menu = Menu(folder, cfg, bios)
         while not quit_ev.is_set():
             choice = first or menu.run(streamer, state, quit_ev)
