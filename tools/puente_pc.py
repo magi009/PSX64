@@ -442,6 +442,8 @@ class RetroOptionsIntl(ctypes.Structure):
 ENV_CB = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_uint, ctypes.c_void_p)
 VIDEO_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_size_t)
 AUDIO_CB = ctypes.CFUNCTYPE(None, ctypes.c_int16, ctypes.c_int16)
+LOG_CB = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p)
+DEBUG = bool(os.environ.get("PUENTE_DEBUG"))
 AUDIO_BATCH_CB = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)
 POLL_CB = ctypes.CFUNCTYPE(None)
 STATE_CB = ctypes.CFUNCTYPE(ctypes.c_int16, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)
@@ -685,6 +687,7 @@ class Juego:
         self.raw = None                      # (bytes, w, h, pitch, fmt) del último cuadro
         self.new_frame = False
         self.keep = []
+        self.last_log = []                   # últimos avisos del núcleo
         self.declared = {}                   # opciones que anuncia el núcleo: clave -> (valores, defecto)
         self.values = {}                     # clave -> valor elegido (bytes)
         self.rate = 44100.0
@@ -703,6 +706,7 @@ class Juego:
         self.lib = ctypes.CDLL(core_path)
         L = self.lib
         self.cb_env = ENV_CB(self._env)
+        self.cb_log = LOG_CB(self._log)
         self.cb_video = VIDEO_CB(self._video)
         self.cb_audio = AUDIO_CB(self._audio1)
         self.cb_batch = AUDIO_BATCH_CB(self._audio)
@@ -731,7 +735,8 @@ class Juego:
             gi.size = len(blob)
         L.retro_load_game.restype = ctypes.c_bool
         if not L.retro_load_game(ctypes.byref(gi)):
-            raise RuntimeError("el núcleo no pudo cargar el juego (¿falta la BIOS? ¿formato?)")
+            extra = ("\n  El núcleo dijo: " + "\n  ".join(self.last_log[-5:])) if self.last_log else ""
+            raise RuntimeError("el núcleo no pudo cargar el juego (¿falta la BIOS? ¿formato?)" + extra)
         av = RetroAVInfo()
         L.retro_get_system_av_info(ctypes.byref(av))
         self.fps = av.timing.fps or 60.0
@@ -818,8 +823,17 @@ class Juego:
             pass
 
     def _env(self, cmd, data):
+        r = self._env2(cmd, data)
+        if DEBUG:
+            print(f"  env {cmd & 0xFFFF:3d} -> {r}")
+        return r
+
+    def _env2(self, cmd, data):
         cmd &= 0xFFFF
         try:
+            if cmd == 27:                                    # GET_LOG_INTERFACE
+                ctypes.cast(data, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.cast(self.cb_log, ctypes.c_void_p).value
+                return True
             if cmd == 10:                                    # SET_PIXEL_FORMAT
                 fmt = ctypes.cast(data, ctypes.POINTER(ctypes.c_int))[0]
                 if fmt in (0, 1, 2):
@@ -919,6 +933,17 @@ class Juego:
         except Exception as e:
             print(f"(aviso del frontend: {e})")
         return False
+
+    def _log(self, level, fmt):
+        # Sólo vemos el texto de formato (los argumentos variables no llegan a Python),
+        # pero basta para saber qué se queja el núcleo.
+        if level >= 2 or DEBUG:
+            txt = (fmt or b"").decode(errors="replace").rstrip()
+            if txt:
+                self.last_log.append(txt)
+                del self.last_log[:-20]
+                if DEBUG or level >= 3:
+                    print(f"  núcleo: {txt}")
 
     # -- imagen, sonido, mando --------------------------------------------
     def _video(self, data, w, h, pitch):

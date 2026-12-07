@@ -66,6 +66,46 @@ jobs:
           name: bridge_test
           path: bridge_test/bridge_test.z64
 
+  nucleos_reales:
+    # Arranca los núcleos de verdad (SwanStation con OpenGL por software, Beetle)
+    # con el frontend del puente, una BIOS de mentira y un disco vacío.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencias
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libegl1 libegl-mesa0 libgl1-mesa-dri libgles2 > /dev/null
+          pip install -q numpy pillow pyserial
+      - name: Descargar núcleos
+        run: |
+          mkdir -p nucleos && cd nucleos
+          for n in swanstation mednafen_psx; do
+            wget -q https://buildbot.libretro.com/nightly/linux/x86_64/latest/${n}_libretro.so.zip
+            unzip -o -q ${n}_libretro.so.zip
+          done
+          ls -la
+      - name: BIOS y disco de mentira
+        run: |
+          mkdir -p prueba && cd prueba
+          python3 - <<'PY'
+          import struct
+          bios = bytearray(524288)
+          bios[0:8] = struct.pack("<II", 0x0BF00000, 0)      # j 0xBFC00000 ; nop (bucle)
+          bios[0x108:0x108+27] = b"Sony Computer Entertainment"
+          for n in ("scph5501.bin", "scph1001.bin", "SCPH1001.BIN", "scph5500.bin", "scph5502.bin"):
+              open(n, "wb").write(bios)
+          open("disco.bin", "wb").write(bytes(2352 * 600))
+          open("disco.cue", "w").write('FILE "disco.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n')
+          PY
+      - name: SwanStation (OpenGL)
+        env:
+          PUENTE_DEBUG: "1"
+        run: cd prueba && timeout 300 python3 ../tools/probar_nucleo.py ../nucleos/swanstation_libretro.so disco.cue . 240 2>&1 | tail -150
+      - name: Beetle PSX
+        run: cd prueba && timeout 300 python3 ../tools/probar_nucleo.py ../nucleos/mednafen_psx_libretro.so disco.cue . 120 2>&1 | tail -40
+
   puente_pc:
     runs-on: windows-latest
     steps:
