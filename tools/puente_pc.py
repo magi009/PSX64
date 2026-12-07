@@ -442,7 +442,39 @@ class RetroOptionsIntl(ctypes.Structure):
 ENV_CB = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_uint, ctypes.c_void_p)
 VIDEO_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_size_t)
 AUDIO_CB = ctypes.CFUNCTYPE(None, ctypes.c_int16, ctypes.c_int16)
-LOG_CB = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p)
+# printf del núcleo: los primeros argumentos variables llegan en registros como
+# si fueran normales (x86-64 en Windows y Linux), así que leemos hasta 4.
+LOG_CB = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p,
+                          ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+
+
+def _fmt_log(fmt, args):
+    import re
+    out, k = [], 0
+
+    def sub(m):
+        nonlocal k
+        spec = m.group(0)
+        if spec == "%%":
+            return "%"
+        conv = spec[-1]
+        if k >= len(args) or conv in "fFeEgGaA":
+            return spec
+        v = args[k] or 0
+        k += 1
+        try:
+            if conv == "s":
+                return ctypes.string_at(v).decode(errors="replace") if v else "(null)"
+            if conv in "di":
+                v &= 0xFFFFFFFF
+                return str(v - (1 << 32) if v >= 1 << 31 else v)
+            if conv in "uxXc":
+                v &= 0xFFFFFFFF
+                return chr(v) if conv == "c" else (format(v, conv) if conv != "u" else str(v))
+        except Exception:
+            pass
+        return spec
+    return re.sub(r"%[-+ #0-9.]*(?:hh|h|ll|l|z|j|t)?[%sdiuxXcfFeEgGaAp]", sub, fmt)
 DEBUG = bool(os.environ.get("PUENTE_DEBUG"))
 AUDIO_BATCH_CB = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)
 POLL_CB = ctypes.CFUNCTYPE(None)
@@ -688,6 +720,7 @@ class Juego:
         self.new_frame = False
         self.keep = []
         self.last_log = []                   # últimos avisos del núcleo
+        self.mask = 0                        # botones que el juego no ve (atajos)
         self.declared = {}                   # opciones que anuncia el núcleo: clave -> (valores, defecto)
         self.values = {}                     # clave -> valor elegido (bytes)
         self.rate = 44100.0
@@ -701,6 +734,7 @@ class Juego:
         os.makedirs(savedir, exist_ok=True)
         self.savedir_b = ctypes.create_string_buffer(_enc(savedir))
         self.state_path = os.path.join(savedir, os.path.splitext(os.path.basename(game_path))[0] + ".estado")
+        self.quick_path = os.path.join(savedir, os.path.splitext(os.path.basename(game_path))[0] + ".rapido")
         self.fps = 60.0
 
         self.lib = ctypes.CDLL(core_path)
@@ -934,11 +968,9 @@ class Juego:
             print(f"(aviso del frontend: {e})")
         return False
 
-    def _log(self, level, fmt):
-        # Sólo vemos el texto de formato (los argumentos variables no llegan a Python),
-        # pero basta para saber qué se queja el núcleo.
+    def _log(self, level, fmt, a1, a2, a3, a4):
         if level >= 2 or DEBUG:
-            txt = (fmt or b"").decode(errors="replace").rstrip()
+            txt = _fmt_log((fmt or b"").decode(errors="replace"), [a1, a2, a3, a4]).rstrip()
             if txt:
                 self.last_log.append(txt)
                 del self.last_log[:-20]
@@ -977,7 +1009,7 @@ class Juego:
         if port != 0:
             return 0
         device &= 0xFF
-        raw = self.pad.get("buttons", 0)
+        raw = self.pad.get("buttons", 0) & ~self.mask
         sx, sy = self.pad.get("sx", 0), self.pad.get("sy", 0)
         if device == 1:                                      # JOYPAD
             pressed = 0
@@ -997,7 +1029,8 @@ class Juego:
         return 0
 
     # -- partidas guardadas ---------------------------------------------
-    def save_state(self):
+    def save_state(self, path=None):
+        path = path or self.state_path
         try:
             self.lib.retro_serialize_size.restype = ctypes.c_size_t
             self.lib.retro_serialize.restype = ctypes.c_bool
@@ -1007,18 +1040,18 @@ class Juego:
             buf = ctypes.create_string_buffer(n)
             if not self.lib.retro_serialize(buf, ctypes.c_size_t(n)):
                 return False
-            tmp = self.state_path + ".tmp"
+            tmp = path + ".tmp"
             with open(tmp, "wb") as f:
                 f.write(buf.raw)
-            os.replace(tmp, self.state_path)
+            os.replace(tmp, path)
             return True
         except Exception as e:
             print(f"No se pudo guardar la partida: {e}")
             return False
 
-    def load_state(self):
+    def load_state(self, path=None):
         try:
-            with open(self.state_path, "rb") as f:
+            with open(path or self.state_path, "rb") as f:
                 blob = f.read()
             self.lib.retro_unserialize.restype = ctypes.c_bool
             buf = ctypes.create_string_buffer(blob, len(blob))
@@ -1143,11 +1176,27 @@ class Streamer:
         self.last_hdr = (0, W, H, 0)
         self.sent = self.bytes = self.dropped = 0
         self.sent_at = {}
+        self.osd_text, self.osd_until = "", 0.0
         self.th = threading.Thread(target=self._run, daemon=True)
         self.th.start()
 
     def submit_raw(self, raw):
         self._submit(("raw", raw))
+
+    def osd(self, text, secs=2.0):
+        """Mensaje corto encima del juego (por ejemplo 'Guardado')."""
+        self.osd_text, self.osd_until = text, time.time() + secs
+
+    def _draw_osd(self, img):
+        if not self.osd_text or time.time() > self.osd_until:
+            return img
+        img = img.copy()
+        d = ImageDraw.Draw(img)
+        f = ImageFont.load_default()
+        tw = int(d.textlength(self.osd_text, font=f))
+        d.rectangle([6, 6, 18 + tw, 24], fill=(0, 0, 0))
+        d.text((12, 9), self.osd_text, font=f, fill=(255, 255, 120))
+        return img
 
     def submit_img(self, img):
         self._submit(("img", img))
@@ -1213,6 +1262,7 @@ class Streamer:
             try:
                 if item[0] == "raw":
                     img, bits = process(item[1], self.cfg)
+                    img = self._draw_osd(img)
                 else:
                     img, bits = item[1], 16
                 fmt, w, h, payload = encode(img, bits)
@@ -1261,6 +1311,15 @@ def pad_bits(state):
 def hotkey_menu(state):
     raw = state.get("buttons", 0)
     return all((raw >> b) & 1 for b in (B_L, B_R, B_START))
+
+
+B_CUP, B_CDOWN, B_CLEFT, B_CRIGHT = 3, 2, 1, 0
+HOTKEY_SAVE = (B_L, B_R, B_CLEFT)        # L + R + C-izquierda: guardado rápido
+HOTKEY_LOAD = (B_L, B_R, B_CRIGHT)       # L + R + C-derecha: cargar el guardado rápido
+
+
+def held(raw, keys):
+    return all((raw >> b) & 1 for b in keys)
 
 
 class PadReader:
@@ -1380,7 +1439,7 @@ class Menu:
         d.rectangle([0, MH - 32, MW, MH], fill=(20, 24, 70))
         d.text((8, MH - 31), "A: jugar (continua la partida)   B: desde el inicio   START: opciones   L/R: página",
                font=self.small, fill=(255, 255, 255))
-        d.text((8, MH - 16), f"{bios}   >: tiene partida guardada   En juego: L+R+START = menu",
+        d.text((8, MH - 16), f"{bios}  >: partida guardada  Juego: L+R+START menu, L+R+C< guardar, L+R+C> cargar",
                font=self.small, fill=(170, 170, 220))
         return img
 
@@ -1479,7 +1538,9 @@ def play(path, resume, cfg, streamer, state, quit_ev, done_ev, bios, args):
     if resume and os.path.exists(juego.state_path):
         juego.run_frame()
         print("Partida guardada cargada." if juego.load_state() else "No se pudo cargar la partida guardada.")
-    print("Jugando. En el mando, L+R+START vuelve al menú. Ctrl+C aquí para salir.\n")
+    print("Jugando. En el mando: L+R+START = menú, L+R+C-izq = guardar, L+R+C-der = cargar. "
+          "Ctrl+C aquí para salir.\n")
+    combo_prev = 0
     period = 1.0 / juego.fps
     next_t = time.perf_counter()
     emu = 0
@@ -1495,6 +1556,23 @@ def play(path, resume, cfg, streamer, state, quit_ev, done_ev, bios, args):
                 juego.save_state()
                 print("Partida guardada.")
                 return False
+            raw = state.get("buttons", 0)
+            combo = 1 if held(raw, HOTKEY_SAVE) else 2 if held(raw, HOTKEY_LOAD) else 0
+            if combo:                         # el juego no ve los botones del atajo
+                juego.mask = (1 << B_L) | (1 << B_R) | (1 << B_CLEFT) | (1 << B_CRIGHT)
+            elif not raw & juego.mask:
+                juego.mask = 0                # hasta que se suelten todos
+            if combo and combo != combo_prev:
+                if combo == 1:
+                    ok = juego.save_state(juego.quick_path)
+                    msg = "Guardado rapido hecho" if ok else "No se pudo guardar"
+                else:
+                    ok = os.path.exists(juego.quick_path) and juego.load_state(juego.quick_path)
+                    msg = "Guardado rapido cargado" if ok else "No hay guardado rapido"
+                    streamer.clear_audio()
+                print(msg)
+                streamer.osd(msg)
+            combo_prev = combo
             now = time.perf_counter()
             if now < next_t:
                 time.sleep(max(0.0, next_t - now - 0.001))

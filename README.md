@@ -153,6 +153,7 @@ se llame), abre `puente_pc.exe` y elige en el menú de la consola:
 - **A**: jugar (continúa la partida guardada)  **B**: desde el inicio
 - **START**: opciones de imagen  **L/R**: página
 - En el juego, **L+R+START**: guardar y volver al menú
+- **L+R+C-izquierda**: guardado rápido · **L+R+C-derecha**: cargar el guardado rápido (aparte del guardado automático)
 
 Opciones (se guardan en `puente_config.json`): emulador (Beetle PSX o PCSX
 ReARMed), resolución 3D interna 1x-8x (supermuestreo: antialiasing), PGXP (3D

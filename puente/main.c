@@ -130,14 +130,24 @@ static bool draw_frame(surface_t *fb, uint32_t slot, uint32_t w, uint32_t h, uin
 /* ------------------------------------------------------------------ */
 /* Sonido: anillo en el cartucho -> cola local -> chip de audio        */
 /* ------------------------------------------------------------------ */
-#define FIFO_BYTES 65536u                         /* ~370 ms */
-#define FIFO_MAX   (44100u * 4u * 150u / 1000u)   /* más de 150 ms: recortar */
-#define FIFO_KEEP  (44100u * 4u * 70u / 1000u)    /* ...hasta 70 ms */
-static uint8_t *fifo;
-static uint32_t fifo_rd, fifo_wr;                 /* contadores en bytes */
-static uint32_t aud_rp;                           /* leído del anillo */
-static bool aud_synced;
+/* La cola guarda muestras estéreo (4 bytes). Para que no se oigan chasquidos:
+ *  - se espera a juntar TARGET antes de sonar (y otra vez tras quedarse sin datos);
+ *  - los relojes del PC y de la consola no van exactamente igual: en vez de
+ *    recortar de golpe, se quita o repite UNA muestra por bloque (inaudible);
+ *  - si se acaba el sonido, la última muestra baja suave a cero (sin "clic"). */
+#define FIFO_FRAMES 32768u                         /* potencia de 2, ~740 ms */
+#define MS_FRAMES(ms) (44100u * (ms) / 1000u)
+#define TARGET   MS_FRAMES(64)
+#define TOO_MUCH MS_FRAMES(300)
+static uint32_t *fifo;
+static uint32_t fifo_rd, fifo_wr;                 /* contadores en muestras estéreo */
+static uint32_t aud_rp;                           /* bytes leídos del anillo del cartucho */
+static bool aud_synced, aud_playing;
 static uint8_t *aud_tmp;
+static int16_t last_l, last_r;
+static uint32_t aud_underruns;
+
+static inline uint32_t fifo_fill(void) { return fifo_wr - fifo_rd; }
 
 static void audio_pull(uint32_t wp)
 {
@@ -147,34 +157,68 @@ static void audio_pull(uint32_t wp)
         aud_rp = wp - 8192;
         avail = 8192;
     }
+    avail &= ~3u;
     while (avail >= 4) {
         uint32_t off = aud_rp % AUD_RING;
         uint32_t chunk = avail;
         if (chunk > AUD_RING - off) chunk = AUD_RING - off;
         if (chunk > 4096) chunk = 4096;
-        chunk &= ~3u;
         dma_read(aud_tmp, AUD_ADDR + off, chunk);
-        for (uint32_t i = 0; i < chunk; i++)
-            fifo[(fifo_wr + i) % FIFO_BYTES] = aud_tmp[i];
-        fifo_wr += chunk;
+        uint32_t n = chunk / 4, w = fifo_wr & (FIFO_FRAMES - 1);
+        uint32_t first = n < FIFO_FRAMES - w ? n : FIFO_FRAMES - w;
+        memcpy(&fifo[w], aud_tmp, first * 4);
+        memcpy(&fifo[0], aud_tmp + first * 4, (n - first) * 4);
+        fifo_wr += n;
         aud_rp += chunk;
         avail -= chunk;
     }
-    if (fifo_wr - fifo_rd > FIFO_MAX) fifo_rd = fifo_wr - FIFO_KEEP;   /* sin retraso acumulado */
+    if (fifo_fill() > TOO_MUCH) fifo_rd = fifo_wr - TARGET;   /* sólo en casos extremos */
 }
+
+static inline uint32_t fifo_at(uint32_t i) { return fifo[(fifo_rd + i) & (FIFO_FRAMES - 1)]; }
 
 static void audio_feed(void)
 {
     while (audio_can_write()) {
-        short *buf = audio_write_begin();
-        uint32_t need = (uint32_t)audio_get_buffer_length() * 4u;
-        uint32_t have = fifo_wr - fifo_rd;
-        uint8_t *dst = (uint8_t *)buf;
-        if (have >= need) {
-            for (uint32_t i = 0; i < need; i++) dst[i] = fifo[(fifo_rd + i) % FIFO_BYTES];
-            fifo_rd += need;
+        int16_t *buf = audio_write_begin();
+        uint32_t n = (uint32_t)audio_get_buffer_length();
+        uint32_t have = fifo_fill();
+        if (!aud_playing && have >= TARGET) aud_playing = true;
+
+        if (aud_playing && have >= n + 2) {
+            /* ajuste fino del reloj: tomar n-1, n o n+1 muestras de la cola */
+            uint32_t take = n;
+            if (have > TARGET + MS_FRAMES(12)) take++;
+            if (have > TARGET + MS_FRAMES(50)) take++;
+            if (have < TARGET - MS_FRAMES(12)) take--;
+            if (have < TARGET - MS_FRAMES(35)) take--;
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t v = fifo_at((uint32_t)((uint64_t)i * take / n));
+                buf[2 * i] = (int16_t)(v >> 16);
+                buf[2 * i + 1] = (int16_t)v;
+            }
+            fifo_rd += take;
+            last_l = buf[2 * n - 2];
+            last_r = buf[2 * n - 1];
         } else {
-            memset(dst, 0, need);                 /* sin datos: silencio */
+            /* sin datos suficientes: lo que haya y luego bajar suave a cero */
+            uint32_t i = 0;
+            if (aud_playing) {
+                for (; i < have && i < n; i++) {
+                    uint32_t v = fifo_at(i);
+                    buf[2 * i] = last_l = (int16_t)(v >> 16);
+                    buf[2 * i + 1] = last_r = (int16_t)v;
+                }
+                fifo_rd += i;
+                aud_playing = false;
+                aud_underruns++;
+            }
+            for (; i < n; i++) {
+                last_l = (int16_t)(last_l * 15 / 16);
+                last_r = (int16_t)(last_r * 15 / 16);
+                buf[2 * i] = last_l;
+                buf[2 * i + 1] = last_r;
+            }
         }
         audio_write_end();
     }
@@ -210,7 +254,7 @@ int main(void)
     audio_init(44100, AUDIO_INIT_LATENCY_MS(60));
     for (int i = 0; i < NTEX; i++) tex_bufs[i] = malloc_uncached_aligned(64, MAX_TEX_BYTES);
     rdpq_text_register_font(FONT_ID, rdpq_font_load_builtin(FONT_BUILTIN_DEBUG_MONO));
-    fifo = malloc(FIFO_BYTES);
+    fifo = malloc(FIFO_FRAMES * 4);
     aud_tmp = memalign(16, 4096);
     register_VI_handler(on_vi);
     bool usb_ok = usb_initialize() && usb_getcart() == CART_SC64;
@@ -242,11 +286,11 @@ int main(void)
         if (hdr[0] == MAGIC && hdr[1] != last_seq) {
             uint32_t seq = hdr[1];
             snprintf(overlay_line, sizeof(overlay_line),
-                     "PUENTE %lu img/s  %lux%lu %s %s  bus %lu us  usb %lu us  audio %lu ms%s",
+                     "PUENTE %lu img/s  %lux%lu %s %s  bus %lu us  usb %lu us  audio %lu ms cortes %lu%s",
                      (unsigned long)fps, (unsigned long)hdr[2], (unsigned long)hdr[3],
                      hdr[4] == 1 ? "8b" : "16b", hdr[5] ? "suave" : "nitido",
                      (unsigned long)dma_us, (unsigned long)usb_us,
-                     (unsigned long)((fifo_wr - fifo_rd) / 176u), usb_ok ? "" : " SIN USB");
+                     (unsigned long)(fifo_fill() * 1000u / 44100u), (unsigned long)aud_underruns, usb_ok ? "" : " SIN USB");
             surface_t *fb = display_get();
             if (!draw_frame(fb, seq % NSLOTS, hdr[2], hdr[3], hdr[4], hdr[5], &dma_us)) {
                 graphics_fill_screen(fb, 0);

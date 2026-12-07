@@ -102,9 +102,9 @@ jobs:
       - name: SwanStation (OpenGL)
         env:
           PUENTE_DEBUG: "1"
-        run: cd prueba && timeout 300 python3 ../tools/probar_nucleo.py ../nucleos/swanstation_libretro.so disco.cue . 240 2>&1 | tail -150
+        run: cd prueba && timeout 300 python3 -u ../tools/probar_nucleo.py ../nucleos/swanstation_libretro.so disco.cue . 600 2>&1 | grep -v "env  47\|env  17" | head -300
       - name: Beetle PSX
-        run: cd prueba && timeout 300 python3 ../tools/probar_nucleo.py ../nucleos/mednafen_psx_libretro.so disco.cue . 120 2>&1 | tail -40
+        run: cd prueba && timeout 300 python3 -u ../tools/probar_nucleo.py ../nucleos/mednafen_psx_libretro.so disco.cue . 120 2>&1 | tail -40
 
   puente_pc:
     runs-on: windows-latest
