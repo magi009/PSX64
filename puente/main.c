@@ -7,7 +7,10 @@
  * mostró y qué botones están pulsados.
  *
  * Memoria del SummerCart (desplazamiento desde el inicio de la SDRAM):
- *   0x01000000  cabecera: 'PSXB', número de imagen, ancho, alto
+ *   0x01000000  cabecera: 'PSXB', número de imagen, ancho, alto, formato
+ *               formato 0: 320x240 RGBA5551 (153600 bytes)
+ *               formato 1: paleta de 256 colores RGBA5551 (512 bytes) +
+ *                          320x240 índices de 8 bits; la convierte el RDP
  *   0x01001000  casilla 0 de imagen   (cada casilla: 256 KB)
  *   ...         casillas 1..5
  * La imagen número n está en la casilla n % 6. El PC sólo reescribe una
@@ -24,6 +27,7 @@
 #include <usb.h>
 #include <stdio.h>
 #include <string.h>
+#include <malloc.h>
 
 #define W 320
 #define H 240
@@ -34,6 +38,7 @@
 #define SLOT_ADDR(i) (SC64_SDRAM + 0x01001000u + (uint32_t)(i) * 0x40000u)
 #define NSLOTS 6
 #define MAGIC  0x50535842u                 /* 'PSXB' */
+#define CI8_BYTES (512 + W * H)
 
 #define PI_DOM1_LAT ((volatile uint32_t *)0xA4600014)
 #define PI_DOM1_PWD ((volatile uint32_t *)0xA4600018)
@@ -71,6 +76,19 @@ static bool pad_changed(void)
     return ch;
 }
 
+/* Imagen de 8 bits: el RDP la pinta en el framebuffer usando la paleta */
+static uint8_t *ci_buf;
+static void draw_ci8(surface_t *fb)
+{
+    rdpq_attach(fb, NULL);
+    rdpq_set_mode_copy(false);
+    rdpq_mode_tlut(TLUT_RGBA16);
+    rdpq_tex_upload_tlut((uint16_t *)ci_buf, 0, 256);
+    surface_t img = surface_make(ci_buf + 512, FMT_CI8, W, H, W);
+    rdpq_tex_blit(&img, 0, 0, NULL);
+    rdpq_detach_wait();
+}
+
 static void waiting_screen(const char *line2, uint32_t polls)
 {
     surface_t *fb = display_try_get();
@@ -91,6 +109,8 @@ int main(void)
 {
     display_init(RESOLUTION_320x240, DEPTH_16_BPP, 3, GAMMA_NONE, FILTERS_RESAMPLE);
     joypad_init();
+    rdpq_init();
+    ci_buf = memalign(64, CI8_BYTES);
     register_VI_handler(on_vi);
     bool usb_ok = usb_initialize() && usb_getcart() == CART_SC64;
 
@@ -111,13 +131,20 @@ int main(void)
 
         uint32_t magic = io_read(HDR_ADDR);
         uint32_t seq = io_read(HDR_ADDR + 4);
+        uint32_t fmt = io_read(HDR_ADDR + 16);
         polls++;
 
         if (magic == MAGIC && seq != last_seq) {
             surface_t *fb = display_get();
             uint64_t t0 = get_ticks_us();
-            dma_read(fb->buffer, SLOT_ADDR(seq % NSLOTS), FRAME_BYTES);
-            dma_us = (uint32_t)(get_ticks_us() - t0);
+            if (fmt == 1 && ci_buf) {
+                dma_read(ci_buf, SLOT_ADDR(seq % NSLOTS), CI8_BYTES);
+                dma_us = (uint32_t)(get_ticks_us() - t0);
+                draw_ci8(fb);
+            } else {
+                dma_read(fb->buffer, SLOT_ADDR(seq % NSLOTS), FRAME_BYTES);
+                dma_us = (uint32_t)(get_ticks_us() - t0);
+            }
             last_seq = seq;
             shown = seq;
             streaming = true;
@@ -126,22 +153,23 @@ int main(void)
                 char l[80];
                 graphics_set_color(0xFFFFFFFF, 0);
                 graphics_draw_box(fb, 0, 0, W, 10, graphics_make_color(0, 0, 0, 255));
-                snprintf(l, sizeof(l), "PUENTE %lu img/s bus %lu usb %lu #%lu%s",
-                         (unsigned long)fps, (unsigned long)dma_us, (unsigned long)usb_us,
-                         (unsigned long)seq, usb_ok ? "" : " SIN USB");
+                snprintf(l, sizeof(l), "PUENTE %lu img/s %s bus %lu usb %lu%s",
+                         (unsigned long)fps, fmt == 1 ? "8b" : "16b", (unsigned long)dma_us,
+                         (unsigned long)usb_us, usb_ok ? "" : " SIN USB");
                 graphics_draw_text(fb, 2, 1, l);
             }
             display_show(fb);
             fps_count++;
-            /* aviso al PC: si cambió el mando o cada 2 imágenes (el PC necesita saber
-             * qué casillas puede reutilizar; tiene 6) */
-            if (usb_ok && (pad_changed() || (seq & 1) == 0)) { send_status(shown, fps); last_status_vi = vi_count; }
+            /* aviso al PC en cada imagen: el PC sólo escribe una casilla nueva
+             * cuando sabe que la consola ya mostró la anterior */
+            (void)pad_changed();
+            if (usb_ok) { send_status(shown, fps); last_status_vi = vi_count; }
         } else {
             if (streaming && vi_count - last_frame_vi > 120) streaming = false;   /* 2 s sin imágenes */
             if (!streaming && (polls & 0x3FF) == 0)
                 waiting_screen(usb_ok ? "USB del SummerCart64: OK" : "USB no disponible (?)", polls);
             /* mando y latido aunque no lleguen imágenes */
-            if (usb_ok && vi_count - last_status_vi >= 3) { send_status(shown, fps); last_status_vi = vi_count; }
+            if (usb_ok && (pad_changed() || vi_count - last_status_vi >= 3)) { send_status(shown, fps); last_status_vi = vi_count; }
         }
 
         if (vi_count - fps_vi >= 60) {

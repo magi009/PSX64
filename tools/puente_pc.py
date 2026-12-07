@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""
-puente_pc - Lado PC del puente PSX64: manda imágenes a la Analogue 3D por el
-USB del SummerCart64 y recibe de vuelta qué imagen mostró y el mando.
-
-Fase actual: PRUEBA DE VELOCIDAD. Manda una animación de prueba lo más
-rápido que permita la consola y muestra cada segundo:
-  enviadas/s, mostradas/s en la consola, MB/s por USB y botones del mando.
+r"""
+puente_pc - Lado PC del puente PSX64. Un emulador de PS1 (núcleo libretro)
+corre en el PC; cada imagen va a la Analogue 3D por el USB del SummerCart64 y
+el mando de la consola vuelve al PC.
 
 Uso:
-  puente_pc               (busca el SummerCart64 automáticamente)
-  puente_pc --puerto COM5
-  puente_pc --listar      (muestra los puertos serie)
+  puente_pc                     menú con los juegos de la carpeta actual
+  puente_pc "C:\juegos\Crash.cue" arranca ese juego (L+R+START: menú)
+  puente_pc C:\juegos            menú con los juegos de esa carpeta
+  puente_pc --calidad           imagen de 16 bits (por defecto 8 bits, 60/s)
+  puente_pc --prueba            animación de prueba
+  puente_pc --puerto COM5 / --listar / --diag
 
-En la consola debe estar cargada la ROM puente.z64.
+En la consola debe estar abierta la ROM puente.z64.
 """
 import argparse
 import struct
@@ -231,37 +231,6 @@ def find_port(verbose=False):
     return None, None
 
 
-def rgb5551(r, g, b):
-    return ((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | 1
-
-
-def make_test_frames(n=60):
-    """Animación de prueba: degradado, barra móvil y contador en binario."""
-    rows = []
-    for y in range(H):
-        row = bytearray()
-        for x in range(W):
-            row += struct.pack(">H", rgb5551(x * 255 // W, y * 255 // H, 128))
-        rows.append(bytes(row))
-    white = struct.pack(">H", rgb5551(255, 255, 255)) * 16
-    red = struct.pack(">H", rgb5551(255, 0, 0)) * 8
-    frames = []
-    for f in range(n):
-        bx = (f * W // n) % (W - 16)
-        out = bytearray()
-        for y in range(H):
-            row = bytearray(rows[y])
-            row[bx * 2:(bx + 16) * 2] = white
-            if 200 <= y < 216:
-                for bit in range(8):
-                    if (f >> bit) & 1:
-                        x0 = 16 + bit * 12
-                        row[x0 * 2:(x0 + 8) * 2] = red
-            out += row
-        frames.append(bytes(out))
-    return frames
-
-
 BUTTONS = [  # bits de joypad_buttons_t.raw (16 bits, el primer campo es el bit 15)
     (15, "A"), (14, "B"), (13, "Z"), (12, "START"), (11, "ARRIBA"), (10, "ABAJO"),
     (9, "IZQ"), (8, "DER"), (5, "L"), (4, "R"),
@@ -445,15 +414,14 @@ class Juego:
         raw = np.ctypeslib.as_array((ctypes.c_uint8 * (pitch * h)).from_address(data)).reshape(h, pitch)
         if self.fmt == 1:
             px = raw.view(np.uint32)[:, :w][idx]
-            r = (px >> 19) & 31; g = (px >> 11) & 31; b = (px >> 3) & 31
+            r = (px >> 16) & 255; g = (px >> 8) & 255; b = px & 255
         elif self.fmt == 2:
             px = raw.view(np.uint16)[:, :w][idx].astype(np.uint32)
-            r = px >> 11; g = (px >> 6) & 31; b = px & 31
+            r = (px >> 11) << 3; g = ((px >> 5) & 63) << 2; b = (px & 31) << 3
         else:
             px = raw.view(np.uint16)[:, :w][idx].astype(np.uint32)
-            r = (px >> 10) & 31; g = (px >> 5) & 31; b = px & 31
-        out = ((r << 11) | (g << 6) | (b << 1) | 1).astype(">u2")
-        self.frame = out.tobytes()
+            r = ((px >> 10) & 31) << 3; g = ((px >> 5) & 31) << 3; b = (px & 31) << 3
+        self.frame = np.dstack((r, g, b)).astype(np.uint8)   # (240, 320, 3)
         self.new_frame = True
 
     def _state(self, port, device, index, id_):
@@ -488,52 +456,270 @@ class Juego:
             self.lib.retro_deinit()
         except Exception:
             pass
+        # descargar la DLL para poder arrancar otro juego desde cero
+        try:
+            if os.name == "nt":
+                import _ctypes
+                _ctypes.FreeLibrary(self.lib._handle)
+            else:
+                import _ctypes
+                _ctypes.dlclose(self.lib._handle)
+        except Exception:
+            pass
 
 
-def run_game(sc, args, state, sent_at, ahead):
-    core = ensure_core(args.nucleo or os.path.join(base_dir(), NUCLEO_DEFECTO))
-    juego = Juego(core, args.juego, state)
-    print("Jugando. Ctrl+C para terminar.\n")
 
-    lock = threading.Condition()
-    box = {"frame": None, "stop": False, "sent": 0, "bytes": 0, "dropped": 0}
+# ---------------------------------------------------------------------------
+# Imagen -> formato de la consola
+# ---------------------------------------------------------------------------
+import numpy as np
 
-    def sender():
-        n = 0
+
+def encode(rgb, mode):
+    """rgb: (240, 320, 3) uint8. Devuelve (formato, bytes) para la consola.
+    mode 8: paleta de 256 colores + índices (la consola la pinta con el RDP)
+    mode 16: RGBA5551 directo (más fiel, el doble de datos)"""
+    if mode == 16:
+        c = rgb.astype(np.uint16)
+        px = ((c[..., 0] >> 3) << 11) | ((c[..., 1] >> 3) << 6) | ((c[..., 2] >> 3) << 1) | 1
+        return 0, px.astype(">u2").tobytes()
+    from PIL import Image
+    img = Image.fromarray(rgb, "RGB").quantize(colors=256, method=Image.Quantize.FASTOCTREE)
+    idx = img.tobytes()
+    pal = (img.getpalette() or [])[:768]
+    pal += [0] * (768 - len(pal))
+    p = np.array(pal, dtype=np.uint16).reshape(256, 3)
+    tl = ((p[:, 0] >> 3) << 11) | ((p[:, 1] >> 3) << 6) | ((p[:, 2] >> 3) << 1) | 1
+    return 1, tl.astype(">u2").tobytes() + idx
+
+
+class Streamer:
+    """Manda a la consola siempre la imagen más reciente, sin pisar casillas
+    que aún no ha leído. Si la consola va atrasada, las imágenes viejas se
+    descartan (el juego no se frena ni acumula retraso)."""
+
+    def __init__(self, sc, state, mode, ahead):
+        self.sc, self.state, self.mode, self.ahead = sc, state, mode, ahead
+        self.cv = threading.Condition()
+        self.latest = None
+        self.stop = False
+        self.n = 0
+        self.sent = self.bytes = self.dropped = 0
+        self.sent_at = {}
+        self.th = threading.Thread(target=self._run, daemon=True)
+        self.th.start()
+
+    def submit(self, rgb):
+        with self.cv:
+            if self.latest is not None:
+                self.dropped += 1
+            self.latest = rgb
+            self.cv.notify()
+
+    def _run(self):
+        warned = time.time()
         while True:
-            with lock:
-                while box["frame"] is None and not box["stop"]:
-                    lock.wait(0.1)
-                if box["stop"]:
+            with self.cv:
+                while self.latest is None and not self.stop:
+                    self.cv.wait(0.1)
+                if self.stop:
                     return
-            # esperar casilla libre; mientras tanto, se queda la imagen más nueva
-            t_wait = time.time()
-            while n - state["shown"] > ahead and not box["stop"]:
-                if time.time() - t_wait > 3:
-                    print("La consola no responde: ¿está cargada puente.z64?")
-                    t_wait = time.time()
+            t0 = time.time()
+            while self.n - self.state["shown"] > self.ahead and not self.stop:
+                if time.time() - t0 > 3 and time.time() - warned > 3:
+                    print("La consola no responde: ¿está abierta puente.z64?")
+                    warned = time.time()
                 time.sleep(0.0005)
-            with lock:
-                frame, box["frame"] = box["frame"], None
-            if frame is None:
+            with self.cv:
+                rgb, self.latest = self.latest, None
+            if rgb is None:
                 continue
-            sc.send(b"M", SLOT0 + (n % NSLOTS) * SLOT_SIZE, FRAME_BYTES, frame)
-            sc.send(b"M", HDR, 16, struct.pack(">IIII", MAGIC, n, W, H))
-            sc.drop_responses()
-            sent_at[n] = time.perf_counter()
-            sent_at.pop(n - 64, None)
-            box["sent"] += 1
-            box["bytes"] += FRAME_BYTES
-            n += 1
+            fmt, payload = encode(rgb, self.mode)
+            n = self.n
+            self.sc.send(b"M", SLOT0 + (n % NSLOTS) * SLOT_SIZE, len(payload), payload)
+            self.sc.send(b"M", HDR, 20, struct.pack(">IIIII", MAGIC, n, W, H, fmt))
+            self.sc.drop_responses()
+            self.sent_at[n] = time.perf_counter()
+            self.sent_at.pop(n - 64, None)
+            self.sent += 1
+            self.bytes += len(payload)
+            self.n += 1
 
-    th = threading.Thread(target=sender, daemon=True)
-    th.start()
+    def take_stats(self):
+        s = (self.sent, self.bytes, self.dropped)
+        self.sent = self.bytes = self.dropped = 0
+        return s
+
+    def close(self):
+        with self.cv:
+            self.stop = True
+            self.cv.notify()
+
+
+# ---------------------------------------------------------------------------
+# Mando (bits de joypad_buttons_t.raw)
+# ---------------------------------------------------------------------------
+B_A, B_B, B_Z, B_START, B_UP, B_DOWN, B_LEFT, B_RIGHT = 15, 14, 13, 12, 11, 10, 9, 8
+B_L, B_R = 5, 4
+
+
+def pad_bits(state):
+    """Botones de la N64 con el stick convertido en cruceta."""
+    raw = state.get("buttons", 0)
+    sx, sy = state.get("sx", 0), state.get("sy", 0)
+    if sy > 40: raw |= 1 << B_UP
+    if sy < -40: raw |= 1 << B_DOWN
+    if sx < -40: raw |= 1 << B_LEFT
+    if sx > 40: raw |= 1 << B_RIGHT
+    return raw
+
+
+def hotkey_menu(state):
+    raw = state.get("buttons", 0)
+    return all((raw >> b) & 1 for b in (B_L, B_R, B_START))
+
+
+# ---------------------------------------------------------------------------
+# Menú de juegos (lo dibuja el PC; la consola lo muestra como una imagen más)
+# ---------------------------------------------------------------------------
+EXTS = (".cue", ".chd", ".pbp", ".iso", ".m3u", ".img", ".ccd", ".mds", ".bin")
+
+
+def list_games(folder):
+    try:
+        names = sorted(os.listdir(folder), key=str.lower)
+    except OSError:
+        return []
+    files = [n for n in names if os.path.isfile(os.path.join(folder, n))]
+    referenced = set()
+    for n in files:   # los .bin de un .cue no se listan aparte
+        if n.lower().endswith(".cue"):
+            try:
+                with open(os.path.join(folder, n), "r", errors="ignore") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.upper().startswith("FILE"):
+                            q = line.split('"')
+                            ref = q[1] if len(q) >= 3 else line.split()[1]
+                            referenced.add(os.path.basename(ref).lower())
+            except OSError:
+                pass
+    out = []
+    for n in files:
+        low = n.lower()
+        if not low.endswith(EXTS) or low in referenced:
+            continue
+        if low.endswith(".bin") and os.path.getsize(os.path.join(folder, n)) < 2 * 1024 * 1024:
+            continue      # BIOS y otros .bin pequeños no son juegos
+        out.append(n)
+    return out
+
+
+class Menu:
+    VISIBLE = 13
+
+    def __init__(self, folder):
+        from PIL import ImageFont
+        self.folder = folder
+        try:
+            self.font = ImageFont.load_default(size=13)
+            self.big = ImageFont.load_default(size=16)
+        except TypeError:
+            self.font = self.big = ImageFont.load_default()
+        self.sel = 0
+        self.top = 0
+
+    def render(self, games, msg):
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (W, H), (12, 16, 48))
+        d = ImageDraw.Draw(img)
+        d.rectangle([0, 12, W, 32], fill=(30, 40, 110))
+        d.text((8, 14), "PSX64 - Elige un juego", font=self.big, fill=(255, 255, 255))
+        if not games:
+            d.text((10, 50), "No hay juegos en esta carpeta:", font=self.font, fill=(255, 220, 120))
+            d.text((10, 68), self.folder[-46:], font=self.font, fill=(200, 200, 200))
+            d.text((10, 96), "Pon ahí los .cue/.bin, .chd o .pbp", font=self.font, fill=(200, 200, 200))
+            d.text((10, 112), "y vuelve a abrir puente_pc.", font=self.font, fill=(200, 200, 200))
+        y0 = 38
+        for i in range(self.top, min(len(games), self.top + self.VISIBLE)):
+            y = y0 + (i - self.top) * 14
+            name = os.path.splitext(games[i])[0]
+            if len(name) > 44:
+                name = name[:43] + "…"
+            if i == self.sel:
+                d.rectangle([4, y - 1, W - 5, y + 13], fill=(240, 200, 40))
+                d.text((10, y), name, font=self.font, fill=(0, 0, 0))
+            else:
+                d.text((10, y), name, font=self.font, fill=(230, 230, 230))
+        if len(games) > self.VISIBLE:
+            d.text((W - 60, 22 - 8), f"{self.sel + 1}/{len(games)}", font=self.font, fill=(180, 180, 255))
+        bios = "BIOS: SCPH1001" if os.path.exists(os.path.join(base_dir(), "SCPH1001.BIN")) \
+            or os.path.exists(os.path.join(base_dir(), "scph1001.bin")) else "BIOS: simulada"
+        d.rectangle([0, H - 30, W, H], fill=(20, 24, 70))
+        d.text((6, H - 28), msg or "A: jugar   Arriba/Abajo   L/R: página", font=self.font, fill=(255, 255, 255))
+        d.text((6, H - 15), f"{bios}   En juego: L+R+START = menu", font=self.font, fill=(170, 170, 220))
+        return np.asarray(img, dtype=np.uint8)
+
+    def run(self, streamer, state):
+        games = list_games(self.folder)
+        prev = pad_bits(state)
+        hold_t = {}
+        last_send = 0.0
+        dirty = True
+        msg = ""
+        # no arrancar un juego con la A que aún esté pulsada al volver
+        while (pad_bits(state) >> B_A) & 1 or hotkey_menu(state):
+            time.sleep(0.02)
+        prev = pad_bits(state)
+        while True:
+            cur = pad_bits(state)
+            now = time.time()
+            pressed = cur & ~prev
+            for b in (B_UP, B_DOWN):            # repetición al mantener
+                if (cur >> b) & 1:
+                    if (pressed >> b) & 1:
+                        hold_t[b] = now + 0.35
+                    elif now >= hold_t.get(b, now + 1):
+                        pressed |= 1 << b
+                        hold_t[b] = now + 0.08
+            prev = cur
+            if games:
+                old = self.sel
+                if (pressed >> B_UP) & 1: self.sel = (self.sel - 1) % len(games)
+                if (pressed >> B_DOWN) & 1: self.sel = (self.sel + 1) % len(games)
+                if (pressed >> B_L) & 1: self.sel = max(0, self.sel - self.VISIBLE)
+                if (pressed >> B_R) & 1: self.sel = min(len(games) - 1, self.sel + self.VISIBLE)
+                if self.sel < self.top: self.top = self.sel
+                if self.sel >= self.top + self.VISIBLE: self.top = self.sel - self.VISIBLE + 1
+                if self.sel != old: dirty = True
+                if (pressed >> B_A) & 1:
+                    return os.path.join(self.folder, games[self.sel])
+            if dirty or now - last_send > 0.5:   # reenviar para que la consola no se quede esperando
+                streamer.submit(self.render(games, msg))
+                last_send = now
+                dirty = False
+            time.sleep(1 / 60)
+
+
+# ---------------------------------------------------------------------------
+# Partida
+# ---------------------------------------------------------------------------
+def play(path, args, streamer, state):
+    core = ensure_core(args.nucleo or os.path.join(base_dir(), NUCLEO_DEFECTO))
+    t0 = time.time()
+    while (pad_bits(state) >> B_A) & 1 and time.time() - t0 < 2:   # que la A del menú no llegue al juego
+        time.sleep(0.01)
+    juego = Juego(core, path, state)
+    print("Jugando. En el mando, L+R+START vuelve al menú. Ctrl+C aquí para salir.\n")
     period = 1.0 / juego.fps
     next_t = time.perf_counter()
     emu = 0
     t_stat = time.time()
     try:
         while True:
+            if hotkey_menu(state):
+                print("Volviendo al menú...")
+                return
             now = time.perf_counter()
             if now < next_t:
                 time.sleep(max(0.0, next_t - now - 0.001))
@@ -544,41 +730,59 @@ def run_game(sc, args, state, sent_at, ahead):
             emu += 1
             if juego.new_frame:
                 juego.new_frame = False
-                with lock:
-                    if box["frame"] is not None:
-                        box["dropped"] += 1
-                    box["frame"] = juego.frame
-                    lock.notify()
+                streamer.submit(juego.frame)
             t = time.time()
             if t - t_stat >= 1.0:
                 dt = t - t_stat
+                sent, nbytes, dropped = streamer.take_stats()
                 lat = (state["lat_sum"] / state["lat_n"] * 1000) if state["lat_n"] else 0
                 state["lat_sum"], state["lat_n"] = 0.0, 0
-                print(f"juego {emu / dt:5.1f} cuadros/s | enviadas {box['sent'] / dt:5.1f}/s | "
-                      f"consola {state['fps']:3d}/s | saltadas {box['dropped']:3d} | "
-                      f"retraso {lat:5.1f} ms | mando: {describe_buttons(state['buttons'])}")
+                print(f"juego {emu / dt:5.1f}/s | enviadas {sent / dt:5.1f}/s | consola {state['fps']:3d}/s | "
+                      f"USB {nbytes / dt / 1e6:4.1f} MB/s | saltadas {dropped:3d} | retraso {lat:5.1f} ms | "
+                      f"mando: {describe_buttons(state['buttons'])}")
                 emu = 0
-                box["sent"] = box["bytes"] = box["dropped"] = 0
                 t_stat = t
-    except KeyboardInterrupt:
-        pass
     finally:
-        with lock:
-            box["stop"] = True
-            lock.notify()
         juego.close()
 
 
+def test_animation(streamer, state):
+    """Animación de prueba (sin juego): degradado y barra que se mueve."""
+    yy, xx = np.mgrid[0:H, 0:W]
+    base = np.dstack((xx * 255 // W, yy * 255 // H, np.full_like(xx, 128))).astype(np.uint8)
+    f = 0
+    t_stat = time.time()
+    while True:
+        img = base.copy()
+        bx = (f * 5) % (W - 16)
+        img[:, bx:bx + 16] = 255
+        streamer.submit(img)
+        f += 1
+        time.sleep(1 / 60)
+        t = time.time()
+        if t - t_stat >= 1.0:
+            sent, nbytes, dropped = streamer.take_stats()
+            lat = (state["lat_sum"] / state["lat_n"] * 1000) if state["lat_n"] else 0
+            state["lat_sum"], state["lat_n"] = 0.0, 0
+            print(f"enviadas {sent / (t - t_stat):5.1f}/s | consola {state['fps']:3d}/s | "
+                  f"USB {nbytes / (t - t_stat) / 1e6:4.1f} MB/s | retraso {lat:5.1f} ms | "
+                  f"mando: {describe_buttons(state['buttons'])}")
+            t_stat = t
+
+
+# ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="Puente PSX64: juegos de PS1 en la consola")
-    ap.add_argument("juego", nargs="?", help="juego de PS1 (.cue, .bin, .chd, .pbp); sin juego: animación de prueba")
+    ap.add_argument("juego", nargs="?", help="juego de PS1 o carpeta de juegos (por defecto, la carpeta actual)")
+    ap.add_argument("--calidad", action="store_true",
+                    help="imagen de 16 bits (más fiel, el doble de datos; por defecto 8 bits a 60/s)")
+    ap.add_argument("--colchon", type=int, default=2,
+                    help="imágenes que el PC puede ir por delante (1 = menos retraso, 2 = más fluido)")
+    ap.add_argument("--prueba", action="store_true", help="animación de prueba en vez de juegos")
     ap.add_argument("--nucleo", help=f"núcleo libretro (por defecto {NUCLEO_DEFECTO}, se descarga solo)")
     ap.add_argument("--puerto", help="puerto serie del SummerCart64 (p. ej. COM5)")
     ap.add_argument("--listar", action="store_true", help="mostrar puertos serie")
     ap.add_argument("--diag", action="store_true", help="mostrar el detalle de la conexión con el SC64")
-    ap.add_argument("--colchon", type=int, default=1,
-                    help="imágenes que el PC puede ir por delante de la consola (1 = mínima latencia, máx. 5)")
-    ap.add_argument("--max", action="store_true", help="mandar lo más rápido posible (sin límite de 60/s)")
     args = ap.parse_args()
 
     if args.listar:
@@ -598,11 +802,8 @@ def main():
             print("No encontré el SummerCart64.\n")
             ports = list(serial.tools.list_ports.comports())
             if not ports:
-                print("Windows no ve NINGÚN puerto serie (COM). Revisa:")
-                print("  1. Que el cable USB sea de datos (muchos sólo cargan).")
-                print("  2. El Administrador de dispositivos: con el SummerCart64")
-                print("     conectado debe salir en 'Puertos (COM y LPT)'. Si sale con")
-                print("     un aviso amarillo, falta el driver FTDI (VCP).")
+                print("Windows no ve NINGÚN puerto serie (COM). Revisa el cable USB (de datos)")
+                print("y el driver FTDI (sc64_drivers.bat, opción 1).")
             else:
                 print("Puertos que ve Windows:")
                 for p in ports:
@@ -616,92 +817,55 @@ def main():
     else:
         print(f"SummerCart64 en {dev}")
 
-    state = {"shown": -1, "buttons": 0, "fps": 0, "msgs": 0, "lat_sum": 0.0, "lat_n": 0}
-    sent_at = {}
-    ahead = max(1, min(NSLOTS - 1, args.colchon))
+    state = {"shown": -1, "buttons": 0, "sx": 0, "sy": 0, "fps": 0, "msgs": 0, "lat_sum": 0.0, "lat_n": 0}
+    streamer = Streamer(sc, state, 16 if args.calidad else 8, max(1, min(NSLOTS - 1, args.colchon)))
 
     def on_data(dtype, payload):
         if dtype == 0x02 and len(payload) >= 16:
             shown, buttons, stick, fps = struct.unpack(">IIII", payload[:16])
             shown = -1 if shown == 0xFFFFFFFF else shown
-            if shown > state["shown"] and shown in sent_at:
-                # retraso: desde que el PC terminó de mandar la imagen hasta que la consola avisó
-                state["lat_sum"] += time.perf_counter() - sent_at[shown]
+            if shown > state["shown"] and shown in streamer.sent_at:
+                state["lat_sum"] += time.perf_counter() - streamer.sent_at[shown]
                 state["lat_n"] += 1
             state["shown"] = shown
             state["buttons"] = buttons
-            state["sx"] = ((stick >> 8) & 0xFF) - 256 if (stick >> 8) & 0x80 else (stick >> 8) & 0xFF
-            state["sy"] = (stick & 0xFF) - 256 if stick & 0x80 else stick & 0xFF
+            sx, sy = (stick >> 8) & 0xFF, stick & 0xFF
+            state["sx"] = sx - 256 if sx & 0x80 else sx
+            state["sy"] = sy - 256 if sy & 0x80 else sy
             state["fps"] = fps
             state["msgs"] += 1
 
     sc.on_data = on_data
+    print(f"Imagen: {'16 bits (calidad)' if args.calidad else '8 bits (fluida)'}, "
+          f"colchón {streamer.ahead}")
 
-    if args.juego:
-        try:
-            run_game(sc, args, state, sent_at, ahead)
-        except Exception as e:
-            print(f"Error con el juego: {e}")
-        finally:
-            sc.close()
-        return
-
-    print("Preparando animación de prueba...")
-    frames = make_test_frames()
-    print("Enviando. Ctrl+C para terminar.\n")
-
-    n = 0
-    period = 0.0 if args.max else 1.0 / 60.0
-    next_t = time.perf_counter()
-    sent_bytes = 0
-    t_stat = time.time()
-    sent_win = 0
     try:
-        while True:
-            if period:
-                now = time.perf_counter()
-                if now < next_t:
-                    time.sleep(max(0.0, next_t - now - 0.001))
-                    while time.perf_counter() < next_t:
-                        pass
-                next_t = max(next_t + period, time.perf_counter() - period)
-            # no pisar una casilla que la consola aún no terminó de leer
-            t_wait = time.time()
-            while n - state["shown"] > ahead:
-                if time.time() - t_wait > 2:
-                    print("La consola no responde: ¿está cargada puente.z64?")
-                    t_wait = time.time()
-                time.sleep(0.0005)
-            slot = n % NSLOTS
-            if n == 0:
-                ok, _ = sc.call(b"M", SLOT0, FRAME_BYTES, frames[0], timeout=5)
-                if not ok:
-                    print("El SummerCart64 rechazó la escritura en su memoria" if ok is False
-                          else "El SummerCart64 no confirmó la escritura (tiempo agotado)")
-                    return
+        if args.prueba:
+            print("Animación de prueba. Ctrl+C para terminar.\n")
+            test_animation(streamer, state)
+            return
+        folder = os.getcwd()
+        first = None
+        if args.juego:
+            if os.path.isdir(args.juego):
+                folder = os.path.abspath(args.juego)
             else:
-                sc.send(b"M", SLOT0 + slot * SLOT_SIZE, FRAME_BYTES, frames[n % len(frames)])
-            sc.send(b"M", HDR, 16, struct.pack(">IIII", MAGIC, n, W, H))
-            sent_at[n] = time.perf_counter()
-            sent_at.pop(n - 64, None)
-            sc.drop_responses()
-            sent_bytes += FRAME_BYTES + 16
-            sent_win += 1
-            n += 1
-            now = time.time()
-            if now - t_stat >= 1.0:
-                dt = now - t_stat
-                lat = (state["lat_sum"] / state["lat_n"] * 1000) if state["lat_n"] else 0
-                state["lat_sum"], state["lat_n"] = 0.0, 0
-                print(f"enviadas {sent_win / dt:5.1f}/s | consola {state['fps']:3d}/s | "
-                      f"USB {sent_bytes / dt / 1e6:5.2f} MB/s | retraso {lat:5.1f} ms | "
-                      f"mando: {describe_buttons(state['buttons'])}")
-                sent_win = 0
-                sent_bytes = 0
-                t_stat = now
+                first = os.path.abspath(args.juego)
+                folder = os.path.dirname(first)
+        menu = Menu(folder)
+        while True:
+            path = first or menu.run(streamer, state)
+            first = None
+            print(f"\nArrancando {os.path.basename(path)}")
+            try:
+                play(path, args, streamer, state)
+            except Exception as e:
+                print(f"Error con el juego: {e}")
+                time.sleep(2)
     except KeyboardInterrupt:
         pass
     finally:
+        streamer.close()
         sc.close()
 
 

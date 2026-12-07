@@ -146,10 +146,18 @@ Fase actual: **prueba de velocidad** con una animación de prueba.
 4. El PC muestra cada segundo las imágenes enviadas, las mostradas por la
    consola, los MB/s y los botones pulsados en el mando.
 
-Juegos: `puente_pc.exe "C:\ruta\juego.cue"` (o arrastra el juego encima del .exe).
+Juegos: pon los juegos (`.cue`+`.bin`, `.chd`, `.pbp`...) en una carpeta, abre
+`puente_pc.exe` desde ella y elige en el menú que aparece en la consola
+(A: jugar, cruceta/stick: moverse, L/R: página). En el juego, **L+R+START**
+vuelve al menú. También: `puente_pc.exe "C:\ruta\juego.cue"` o arrastrar el
+juego encima del .exe.
+
 Usa el núcleo libretro PCSX ReARMed (se descarga solo la primera vez). Si pones
 `SCPH1001.BIN` junto al .exe, lo usa como BIOS.
 
-Opciones: `--puerto COM5`, `--listar`, `--colchon N`, `--nucleo otro.dll`,
-`--max` (prueba sin límite de 60 imágenes/s).
+Imagen: por defecto 8 bits con paleta por imagen (77 KB, la pinta el RDP de la
+consola, 60 imágenes/s); `--calidad` manda 16 bits (153 KB, más fiel, menos
+fluido). `--colchon 1` reduce el retraso, `--colchon 2` (defecto) es más fluido.
+
+Otras opciones: `--prueba`, `--puerto COM5`, `--listar`, `--diag`, `--nucleo otro.dll`.
 En la consola, L+R+B oculta o muestra la línea de información.
