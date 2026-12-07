@@ -82,7 +82,13 @@ static bool pad_changed(void)
 /* ------------------------------------------------------------------ */
 /* Imagen: el RDP la escala a la pantalla                              */
 /* ------------------------------------------------------------------ */
-static uint8_t *tex_buf;
+/* Tres búferes: mientras el RDP pinta uno, el bus trae la imagen siguiente a otro */
+#define NTEX 3
+static uint8_t *tex_bufs[NTEX];
+static int tex_cur;
+static char overlay_line[128];
+static bool overlay_on = true;
+#define FONT_ID 1
 
 static bool draw_frame(surface_t *fb, uint32_t slot, uint32_t w, uint32_t h, uint32_t fmt,
                        uint32_t filter, uint32_t *dma_us)
@@ -90,6 +96,8 @@ static bool draw_frame(surface_t *fb, uint32_t slot, uint32_t w, uint32_t h, uin
     if (w == 0 || h == 0 || w > 640 || h > 480) return false;
     uint32_t bytes = fmt == 1 ? 512 + w * h : w * h * 2;
     if (bytes > MAX_TEX_BYTES) return false;
+    tex_cur = (tex_cur + 1) % NTEX;
+    uint8_t *tex_buf = tex_bufs[tex_cur];
     uint64_t t0 = get_ticks_us();
     dma_read(tex_buf, SLOT_ADDR(slot), (bytes + 1) & ~1u);
     *dma_us = (uint32_t)(get_ticks_us() - t0);
@@ -110,7 +118,12 @@ static bool draw_frame(surface_t *fb, uint32_t slot, uint32_t w, uint32_t h, uin
         .scale_y = (float)SCR_H / (float)h,
         .filtering = filter != 0,
     });
-    rdpq_detach_wait();
+    if (overlay_on) {
+        rdpq_set_mode_fill(RGBA32(0, 0, 0, 255));
+        rdpq_fill_rectangle(0, 0, SCR_W, 10);
+        rdpq_text_printf(NULL, FONT_ID, 2, 8, "%s", overlay_line);
+    }
+    rdpq_detach_show();   /* el RDP termina por su cuenta y muestra la imagen */
     return true;
 }
 
@@ -195,7 +208,8 @@ int main(void)
     joypad_init();
     rdpq_init();
     audio_init(44100, AUDIO_INIT_LATENCY_MS(60));
-    tex_buf = memalign(64, MAX_TEX_BYTES);
+    for (int i = 0; i < NTEX; i++) tex_bufs[i] = malloc_uncached_aligned(64, MAX_TEX_BYTES);
+    rdpq_text_register_font(FONT_ID, rdpq_font_load_builtin(FONT_BUILTIN_DEBUG_MONO));
     fifo = malloc(FIFO_BYTES);
     aud_tmp = memalign(16, 4096);
     register_VI_handler(on_vi);
@@ -208,13 +222,13 @@ int main(void)
     uint32_t fps = 0, fps_count = 0, fps_vi = vi_count, polls = 0;
     uint32_t last_status_vi = 0, last_frame_vi = 0;
     uint32_t dma_us = 0;
-    bool overlay = true, streaming = false, ever_streamed = false;
+    bool streaming = false, ever_streamed = false;
 
     for (;;) {
         joypad_poll();
         joypad_buttons_t held = joypad_get_buttons(JOYPAD_PORT_1);
         joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
-        if (held.l && held.r && pressed.b) overlay = !overlay;
+        if (held.l && held.r && pressed.b) overlay_on = !overlay_on;
 
         uint32_t hdr[8];
         for (int i = 0; i < 8; i++) hdr[i] = io_read(HDR_ADDR + i * 4);
@@ -227,26 +241,21 @@ int main(void)
 
         if (hdr[0] == MAGIC && hdr[1] != last_seq) {
             uint32_t seq = hdr[1];
+            snprintf(overlay_line, sizeof(overlay_line),
+                     "PUENTE %lu img/s  %lux%lu %s %s  bus %lu us  usb %lu us  audio %lu ms%s",
+                     (unsigned long)fps, (unsigned long)hdr[2], (unsigned long)hdr[3],
+                     hdr[4] == 1 ? "8b" : "16b", hdr[5] ? "suave" : "nitido",
+                     (unsigned long)dma_us, (unsigned long)usb_us,
+                     (unsigned long)((fifo_wr - fifo_rd) / 176u), usb_ok ? "" : " SIN USB");
             surface_t *fb = display_get();
-            bool ok = draw_frame(fb, seq % NSLOTS, hdr[2], hdr[3], hdr[4], hdr[5], &dma_us);
-            if (!ok) graphics_fill_screen(fb, 0);
+            if (!draw_frame(fb, seq % NSLOTS, hdr[2], hdr[3], hdr[4], hdr[5], &dma_us)) {
+                graphics_fill_screen(fb, 0);
+                display_show(fb);
+            }
             last_seq = seq;
             shown = seq;
             streaming = ever_streamed = true;
             last_frame_vi = vi_count;
-            if (overlay) {
-                char l[96];
-                graphics_set_color(0xFFFFFFFF, 0);
-                graphics_draw_box(fb, 0, 0, SCR_W, 10, graphics_make_color(0, 0, 0, 255));
-                snprintf(l, sizeof(l), "PUENTE %lu img/s  %lux%lu %s %s  bus %lu us  usb %lu us  audio %lu ms%s",
-                         (unsigned long)fps, (unsigned long)hdr[2], (unsigned long)hdr[3],
-                         hdr[4] == 1 ? "8b" : "16b", hdr[5] ? "suave" : "nitido",
-                         (unsigned long)dma_us, (unsigned long)usb_us,
-                         (unsigned long)((fifo_wr - fifo_rd) / 176u),
-                         usb_ok ? "" : " SIN USB");
-                graphics_draw_text(fb, 2, 1, l);
-            }
-            display_show(fb);
             fps_count++;
             /* aviso al PC en cada imagen: sólo escribe una casilla nueva cuando
              * sabe que la consola ya mostró la anterior */

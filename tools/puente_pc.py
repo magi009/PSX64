@@ -269,7 +269,8 @@ OPCIONES = [
     ("pgxp", "3D sin temblores (PGXP)", [False, True], ["No", "Sí"], True),
     ("tramado", "Tramado de la PS1", [True, False], ["Si (original)", "No (más limpio)"], True),
     ("salida", "Imagen enviada", ["auto", "320x16", "640x8", "320x8", "640x16"],
-     ["Automática", "320x240 16 bits", "640x240 8 bits", "320x240 8 bits", "640x240 16 bits (lento)"], False),
+     ["Automática (320x240 16 bits)", "320x240 16 bits", "640x240 8 bits (más detalle, menos color)",
+      "320x240 8 bits (más fluido, menos color)", "640x240 16 bits (lento)"], False),
     ("escalado", "Escalado en el PC", ["lanczos", "box", "bilinear"],
      ["Lanczos (nítido)", "Promedio (suave)", "Bilineal"], False),
     ("fxaa", "Suavizar bordes (FXAA)", [False, True], ["No", "Sí"], False),
@@ -740,8 +741,7 @@ def out_size(cfg, w, h):
     """Tamaño y bits de la imagen que va a la consola."""
     mode = cfg["salida"]
     if mode == "auto":
-        base_w = w / max(1, cfg["res3d"]) if cfg["nucleo"] == "beetle" else w
-        mode = "640x8" if base_w > 400 else "320x16"
+        mode = "320x16"     # color idéntico al de la PS1 (15 bits); 8 bits pierde precisión
     ow = 640 if mode.startswith("640") else 320
     bits = 8 if mode.endswith("x8") else 16
     return ow, 240, bits
