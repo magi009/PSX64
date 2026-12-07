@@ -1942,7 +1942,7 @@ def install_service():
     import subprocess
     import winreg
     cmd = subprocess.list2cmdline(service_command())
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
         winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, cmd)
     print("Listo: el puente arrancará solo, escondido, cada vez que entres a Windows.")
     print(f"Juegos: {find_games_folder()}")
@@ -1962,7 +1962,7 @@ def uninstall_service():
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
             winreg.DeleteValue(key, RUN_NAME)
         print("Quitado el arranque automático.")
-    except FileNotFoundError:
+    except OSError:
         print("No estaba puesto el arranque automático.")
     if stop_service():
         print("Puente en segundo plano parado (partida guardada).")
@@ -1984,7 +1984,7 @@ def start_service_mode():
         if os.path.exists(path) and os.path.getsize(path) > 1 << 20:
             os.replace(path, path + ".viejo")
         f = open(path, "a", encoding="utf-8", buffering=1)
-        sys.stdout = sys.stderr = f
+        sys.stdout = sys.stderr = sys.__stdout__ = sys.__stderr__ = f
     except OSError:
         pass
     print(time.strftime("\n=== Puente en segundo plano: %Y-%m-%d %H:%M:%S ==="))
