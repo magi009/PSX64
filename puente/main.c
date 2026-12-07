@@ -53,6 +53,9 @@ static void on_vi(void) { vi_count++; }
 /* Aviso al PC                                                         */
 /* ------------------------------------------------------------------ */
 static uint32_t usb_us;
+static bool g_usb_ok;                             /* para avisar al PC desde draw_frame */
+static uint32_t g_fps;
+static bool acked;                                /* ya avisamos de esta imagen */
 
 static bool need_key;                            /* (ver "bandas" más abajo) */
 
@@ -153,6 +156,11 @@ static bool apply_bands(uint32_t slot, uint32_t w, uint32_t h, uint32_t seq, uin
         }
     }
     *dma_us = (uint32_t)(get_ticks_us() - t0);
+    canvas_seq = seq;
+    need_key = false;
+    /* Avisar YA: los datos ya están en la consola, así el PC manda la siguiente
+     * imagen mientras el RDP pinta ésta (antes esperaba a que se mostrara). */
+    if (g_usb_ok) { send_status(seq, g_fps); acked = true; }
 
     /* 2) el RDP pinta las franjas de paleta dentro del canvas */
     bool any = false;
@@ -177,8 +185,6 @@ static bool apply_bands(uint32_t slot, uint32_t w, uint32_t h, uint32_t seq, uin
         rdpq_tex_blit(&s, 0, y, NULL);
     }
     if (any) rdpq_detach();
-    canvas_seq = seq;
-    need_key = false;
     return true;
 }
 
@@ -213,6 +219,7 @@ static bool draw_frame(surface_t *fb, uint32_t slot, uint32_t w, uint32_t h, uin
     uint64_t t0 = get_ticks_us();
     dma_read(tex_buf, SLOT_ADDR(slot), (bytes + 1) & ~1u);
     *dma_us = (uint32_t)(get_ticks_us() - t0);
+    if (g_usb_ok) { send_status(seq, g_fps); acked = true; }
 
     rdpq_attach(fb, NULL);
     rdpq_set_mode_standard();
@@ -405,6 +412,7 @@ int main(void)
                                                        llama a audio_fill y no suena nada */
     register_VI_handler(on_vi);
     bool usb_ok = usb_initialize() && usb_getcart() == CART_SC64;
+    g_usb_ok = usb_ok;
 
     /* bus del cartucho rápido (el "rapido 4" que pasó la prueba del puente) */
     *PI_DOM1_LAT = 0x05; *PI_DOM1_PWD = 0x04; *PI_DOM1_PGS = 0x07; *PI_DOM1_RLS = 0x02;
@@ -439,6 +447,8 @@ int main(void)
                      (unsigned long)dma_us, (unsigned long)usb_us,
                      (unsigned long)(fifo_fill() * 1000u / 44100u), (unsigned long)aud_underruns, (unsigned long)aud_restarts, usb_ok ? "" : " SIN USB");
             surface_t *fb = display_get();
+            acked = false;
+            g_fps = fps;
             if (!draw_frame(fb, seq % NSLOTS, hdr[2], hdr[3], hdr[4], hdr[5], &dma_us, seq, hdr[7])) {
                 graphics_fill_screen(fb, 0);
                 display_show(fb);
@@ -451,7 +461,8 @@ int main(void)
             /* aviso al PC en cada imagen: sólo escribe una casilla nueva cuando
              * sabe que la consola ya mostró la anterior */
             (void)pad_changed();
-            if (usb_ok) { send_status(shown, fps); last_status_vi = vi_count; }
+            if (usb_ok && !acked) send_status(shown, fps);
+            last_status_vi = vi_count;
         } else {
             if (streaming && vi_count - last_frame_vi > 120) streaming = false;   /* 2 s sin imágenes */
             if (!streaming && (polls & 0x3FF) == 0) waiting_screen(usb_ok, ever_streamed, polls);

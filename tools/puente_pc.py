@@ -302,11 +302,17 @@ OPCIONES = [
     ("fxaa", "Suavizar bordes (FXAA)", [False, True], ["No", "Sí"], False),
     ("nitidez", "Nitidez extra", [0, 1, 2], ["No", "Poca", "Mucha"], False),
     ("filtro", "Filtro en la consola", [1, 0], ["Suave (bilineal)", "Nítido (píxeles)"], False),
+    ("sonido", "Sonido: canales", ["estereo", "mono", "amplio", "invertido"],
+     ["Estéreo (original)", "Mono", "Estéreo amplio (más envolvente)", "Estéreo invertido (izq./der.)"], False),
+    ("tono", "Sonido: tono", ["digital", "calido", "graves", "claro"],
+     ["Digital (tal cual)", "Cálido (como una tele CRT)", "Graves extra", "Voces claras"], False),
+    ("volumen", "Sonido: volumen", [100, 125, 150, 50, 75], ["100%", "125%", "150%", "50%", "75%"], False),
     ("colchon", "Fluidez / retraso", [1, 2, 3], ["1 (menos retraso)", "2 (equilibrado)", "3 (más fluido)"], False),
 ]
 CONFIG_DEFECTO = {"nucleo": "swan", "res3d": 4, "texfiltro": "bilinear", "truecolor": True, "pgxp": True,
                   "msaa": 1, "tramado": False, "salida": "auto", "escalado": "lanczos", "fxaa": False,
-                  "nitidez": 1, "filtro": 1, "colchon": 2, "envio": "rapido"}
+                  "nitidez": 1, "filtro": 1, "colchon": 2, "envio": "rapido",
+                  "sonido": "estereo", "tono": "digital", "volumen": 100}
 
 
 def base_dir():
@@ -753,6 +759,7 @@ class Juego:
         self.keep = []
         self.last_log = []                   # últimos avisos del núcleo
         self.mask = 0                        # botones que el juego no ve (atajos)
+        self.fx = AudioFX(cfg)                # opciones de sonido
         self.declared = {}                   # opciones que anuncia el núcleo: clave -> (valores, defecto)
         self.values = {}                     # clave -> valor elegido (bytes)
         self.rate = 44100.0
@@ -1038,11 +1045,13 @@ class Juego:
                 src = b.reshape(-1, 2).astype(np.float32)
                 x = np.linspace(0, frames - 1, n_out)
                 b = np.stack([np.interp(x, np.arange(frames), src[:, c]) for c in (0, 1)], 1).astype(np.int16).ravel()
+            b = self.fx.process(b.reshape(-1, 2)).ravel()
             self.audio_out(b.astype(">i2").tobytes())
         return frames
 
     def _audio1(self, l, r):
-        self.audio_out(struct.pack(">hh", l, r))
+        b = self.fx.process(np.array([[l, r]], dtype=np.int16))
+        self.audio_out(b.astype(">i2").tobytes())
 
     def _state(self, port, device, index, id_):
         if port != 0:
@@ -1252,6 +1261,59 @@ def reduce_band(blk):
     tl[:nu] = ((np.rint(mr).astype(np.uint16) << 11) | (np.rint(mg).astype(np.uint16) << 6)
                | (np.rint(mb).astype(np.uint16) << 1) | 1)
     return tl, inv.reshape(blk.shape)
+
+
+def _lowpass_fir(fc, taps):
+    """Filtro paso bajo (sinc con ventana) normalizado a ganancia 1."""
+    n = np.arange(taps) - (taps - 1) / 2
+    h = np.sinc(2 * fc / 44100.0 * n) * np.hamming(taps)
+    return (h / h.sum()).astype(np.float32)
+
+
+class AudioFX:
+    """Opciones de sonido, aplicadas en el PC antes de enviar (44100 Hz estéreo).
+    Todos los filtros tienen el mismo retraso (200 muestras, 4,5 ms) para que
+    se puedan mezclar con el sonido original sin que se anulen."""
+    TAPS = 401
+    FIRS = {"calido": _lowpass_fir(6500, TAPS), "bajo": _lowpass_fir(180, TAPS), "medio": _lowpass_fir(900, TAPS)}
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.hist = np.zeros((self.TAPS - 1, 2), dtype=np.float32)
+
+    def process(self, st):              # st: (n, 2) int16
+        cfg = self.cfg
+        ch, tono, vol = cfg.get("sonido", "estereo"), cfg.get("tono", "digital"), cfg.get("volumen", 100)
+        if ch == "estereo" and tono == "digital" and vol == 100:
+            self.hist[:] = 0
+            return st
+        x = st.astype(np.float32)
+        y = x
+        if tono != "digital":
+            ext = np.concatenate([self.hist, x])
+            self.hist = ext[-(self.TAPS - 1):]
+            d = (self.TAPS - 1) // 2
+            dry = ext[d:d + len(x)]
+
+            def f(key):
+                h = self.FIRS[key]
+                return np.stack([np.convolve(ext[:, c], h, mode="valid") for c in (0, 1)], 1)
+            if tono == "calido":
+                y = f("calido")
+            elif tono == "graves":
+                y = dry + 0.8 * f("bajo")
+            elif tono == "claro":
+                y = 0.85 * (dry + 0.6 * (f("medio") - f("bajo")))
+        if ch == "mono":
+            m = y.mean(1, keepdims=True)
+            y = np.concatenate([m, m], 1)
+        elif ch == "amplio":
+            mid, side = (y[:, 0] + y[:, 1]) / 2, (y[:, 0] - y[:, 1]) / 2 * 1.8
+            y = 0.75 * np.stack([mid + side, mid - side], 1)
+        elif ch == "invertido":
+            y = y[:, ::-1]
+        y = y * (vol / 100.0)
+        return np.clip(np.rint(y), -32768, 32767).astype(np.int16)
 
 
 class BandEncoder:
