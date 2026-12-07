@@ -75,8 +75,8 @@ jobs:
           python-version: "3.12"
       - name: Crear puente_pc.exe
         run: |
-          pip install pyserial pyinstaller numpy pillow
-          pyinstaller --onefile --console --name puente_pc tools/puente_pc.py
+          pip install pyserial pyinstaller numpy pillow glfw
+          pyinstaller --onefile --console --collect-all glfw --name puente_pc tools/puente_pc.py
           mkdir paquete
           copy dist\puente_pc.exe paquete\
           copy tools\puente_pc.py paquete\

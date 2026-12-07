@@ -264,10 +264,15 @@ NUCLEO_URL = "https://buildbot.libretro.com/nightly/windows/x86_64/latest/{}.zip
 
 # (clave, título, valores, textos, se aplica al reiniciar el juego)
 OPCIONES = [
-    ("nucleo", "Emulador", ["beetle", "pcsx"], ["Beetle PSX (mejor imagen)", "PCSX ReARMed (rápido)"], True),
-    ("res3d", "Resolución 3D interna", [1, 2, 4, 8], ["1x (original)", "2x", "4x", "8x"], True),
+    ("nucleo", "Emulador", ["swan", "beetle", "pcsx"],
+     ["SwanStation (tarjeta gráfica)", "Beetle PSX (procesador)", "PCSX ReARMed (rápido)"], True),
+    ("res3d", "Resolución 3D interna", [1, 2, 3, 4, 6, 8], ["1x (original)", "2x", "3x", "4x", "6x", "8x"], True),
+    ("texfiltro", "Filtro de texturas", ["nearest", "bilinear", "jinc2", "xbr"],
+     ["Ninguno (píxeles)", "Bilineal (suave)", "JINC2 (suave y nítido)", "xBR (dibujos)"], True),
+    ("truecolor", "Color verdadero (24 bits)", [True, False], ["Sí (sin puntitos)", "No (original)"], True),
     ("pgxp", "3D sin temblores (PGXP)", [False, True], ["No", "Sí"], True),
-    ("tramado", "Tramado de la PS1", [True, False], ["Si (original)", "No (más limpio)"], True),
+    ("msaa", "Antialiasing MSAA", [1, 2, 4, 8], ["No", "2x", "4x", "8x"], True),
+    ("tramado", "Tramado de la PS1", [True, False], ["Sí (original)", "No (más limpio)"], True),
     ("salida", "Imagen enviada", ["auto", "320x16", "640x8", "320x8", "640x16"],
      ["Automática (320x240 16 bits)", "320x240 16 bits", "640x240 8 bits (más detalle, menos color)",
       "320x240 8 bits (más fluido, menos color)", "640x240 16 bits (lento)"], False),
@@ -278,8 +283,9 @@ OPCIONES = [
     ("filtro", "Filtro en la consola", [1, 0], ["Suave (bilineal)", "Nítido (píxeles)"], False),
     ("colchon", "Fluidez / retraso", [1, 2, 3], ["1 (menos retraso)", "2 (equilibrado)", "3 (más fluido)"], False),
 ]
-CONFIG_DEFECTO = {"nucleo": "beetle", "res3d": 2, "pgxp": True, "tramado": False, "salida": "auto",
-                  "escalado": "lanczos", "fxaa": False, "nitidez": 1, "filtro": 1, "colchon": 2}
+CONFIG_DEFECTO = {"nucleo": "swan", "res3d": 4, "texfiltro": "bilinear", "truecolor": True, "pgxp": True,
+                  "msaa": 1, "tramado": False, "salida": "auto", "escalado": "lanczos", "fxaa": False,
+                  "nitidez": 1, "filtro": 1, "colchon": 2}
 
 
 def base_dir():
@@ -451,6 +457,225 @@ def _enc(s):
     return s.encode("mbcs" if os.name == "nt" else "utf-8")
 
 
+# ---------------------------------------------------------------------------
+# OpenGL para núcleos que dibujan con la tarjeta gráfica (SwanStation...)
+# ---------------------------------------------------------------------------
+class RetroHWRender(ctypes.Structure):
+    _fields_ = [("context_type", ctypes.c_int), ("context_reset", ctypes.c_void_p),
+                ("get_current_framebuffer", ctypes.c_void_p), ("get_proc_address", ctypes.c_void_p),
+                ("depth", ctypes.c_bool), ("stencil", ctypes.c_bool), ("bottom_left_origin", ctypes.c_bool),
+                ("version_major", ctypes.c_uint), ("version_minor", ctypes.c_uint),
+                ("cache_context", ctypes.c_bool), ("context_destroy", ctypes.c_void_p),
+                ("debug_context", ctypes.c_bool)]
+
+
+FB_CB = ctypes.CFUNCTYPE(ctypes.c_size_t)
+PROC_CB = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_char_p)
+VOID_CB = ctypes.CFUNCTYPE(None)
+HW_FRAME_VALID = ctypes.c_void_p(-1).value
+
+GL_FRAMEBUFFER, GL_READ_FRAMEBUFFER, GL_RENDERBUFFER = 0x8D40, 0x8CA8, 0x8D41
+GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT, GL_DEPTH_STENCIL_ATTACHMENT = 0x8CE0, 0x8D00, 0x821A
+GL_DEPTH24_STENCIL8, GL_DEPTH_COMPONENT24 = 0x88F0, 0x81A6
+GL_TEXTURE_2D, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE = 0x0DE1, 0x8058, 0x1908, 0x1401
+GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_LINEAR = 0x2801, 0x2800, 0x2601
+GL_PACK_ALIGNMENT, GL_FRAMEBUFFER_COMPLETE = 0x0D05, 0x8CD5
+
+
+class GLContext:
+    """Contexto OpenGL invisible: GLFW (Windows) o EGL sin pantalla (Linux)."""
+
+    def __init__(self, major, minor, core):
+        self.backend = None
+        try:
+            import glfw
+            if not glfw.init():
+                raise RuntimeError("glfw.init")
+            glfw.window_hint(glfw.VISIBLE, False)
+            if major:
+                glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, major)
+                glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, minor)
+            if core:
+                glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
+            self.win = glfw.create_window(64, 64, "PSX64", None, None)
+            if not self.win:
+                raise RuntimeError("no se pudo crear la ventana OpenGL")
+            glfw.make_context_current(self.win)
+            self.glfw = glfw
+            self.backend = "glfw"
+        except ImportError:
+            self._egl(major, minor, core)
+
+    def _egl(self, major, minor, core):
+        egl = ctypes.CDLL("libEGL.so.1")
+        egl.eglGetProcAddress.restype = ctypes.c_void_p
+        egl.eglGetProcAddress.argtypes = [ctypes.c_char_p]
+        egl.eglGetPlatformDisplay = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p)(
+            egl.eglGetProcAddress(b"eglGetPlatformDisplay"))
+        dpy = egl.eglGetPlatformDisplay(0x31DD, None, None)          # EGL_PLATFORM_SURFACELESS_MESA
+        egl.eglInitialize.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        if not egl.eglInitialize(dpy, None, None):
+            raise RuntimeError("EGL no disponible")
+        egl.eglBindAPI(0x30A2)                                       # EGL_OPENGL_API
+        attrs = (ctypes.c_int * 5)(0x3040, 0x0008, 0x3038, 0, 0)     # RENDERABLE_TYPE=OPENGL_BIT
+        cfg = ctypes.c_void_p()
+        n = ctypes.c_int()
+        egl.eglChooseConfig.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        egl.eglChooseConfig(dpy, attrs, ctypes.byref(cfg), 1, ctypes.byref(n))
+        ca = [0x3098, major or 2, 0x30FB, minor or 1]
+        if core:
+            ca += [0x30FD, 1]                                        # PROFILE_MASK = CORE
+        ca += [0x3038]
+        cattrs = (ctypes.c_int * len(ca))(*ca)
+        egl.eglCreateContext.restype = ctypes.c_void_p
+        egl.eglCreateContext.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        ctx = egl.eglCreateContext(dpy, cfg, None, cattrs)
+        if not ctx:
+            raise RuntimeError("no se pudo crear el contexto OpenGL")
+        egl.eglMakeCurrent.argtypes = [ctypes.c_void_p] * 4
+        egl.eglMakeCurrent(dpy, None, None, ctx)
+        self.egl, self.dpy, self.ctx = egl, dpy, ctx
+        self.backend = "egl"
+
+    def get_proc(self, name):
+        if self.backend == "glfw":
+            p = self.glfw.get_proc_address(name.decode() if isinstance(name, bytes) else name)
+            return ctypes.cast(p, ctypes.c_void_p).value if p else 0
+        return self.egl.eglGetProcAddress(name if isinstance(name, bytes) else name.encode()) or 0
+
+    def fn(self, name, restype, *argtypes):
+        addr = self.get_proc(name.encode())
+        if not addr:
+            raise RuntimeError(f"falta la función OpenGL {name}")
+        return ctypes.CFUNCTYPE(restype, *argtypes)(addr)
+
+    def destroy(self):
+        try:
+            if self.backend == "glfw":
+                self.glfw.destroy_window(self.win)
+            elif self.backend == "egl":
+                self.egl.eglMakeCurrent(self.dpy, None, None, None)
+                self.egl.eglDestroyContext(self.dpy, self.ctx)
+        except Exception:
+            pass
+
+
+class HWRenderer:
+    """Framebuffer donde dibuja el núcleo y lectura de cada imagen."""
+
+    def __init__(self, cb, width, height):
+        self.cb = cb
+        core = cb.context_type == 3
+        self.gl = GLContext(cb.version_major, cb.version_minor, core)
+        g = self.gl
+        u, i, p = ctypes.c_uint, ctypes.c_int, ctypes.c_void_p
+        self.glGenFramebuffers = g.fn("glGenFramebuffers", None, i, p)
+        self.glBindFramebuffer = g.fn("glBindFramebuffer", None, u, u)
+        self.glGenTextures = g.fn("glGenTextures", None, i, p)
+        self.glBindTexture = g.fn("glBindTexture", None, u, u)
+        self.glTexImage2D = g.fn("glTexImage2D", None, u, i, i, i, i, i, u, u, p)
+        self.glTexParameteri = g.fn("glTexParameteri", None, u, u, i)
+        self.glFramebufferTexture2D = g.fn("glFramebufferTexture2D", None, u, u, u, u, i)
+        self.glGenRenderbuffers = g.fn("glGenRenderbuffers", None, i, p)
+        self.glBindRenderbuffer = g.fn("glBindRenderbuffer", None, u, u)
+        self.glRenderbufferStorage = g.fn("glRenderbufferStorage", None, u, u, i, i)
+        self.glFramebufferRenderbuffer = g.fn("glFramebufferRenderbuffer", None, u, u, u, u)
+        self.glCheckFramebufferStatus = g.fn("glCheckFramebufferStatus", u, u)
+        self.glReadPixels = g.fn("glReadPixels", None, i, i, i, i, u, u, p)
+        self.glPixelStorei = g.fn("glPixelStorei", None, u, i)
+        self.glBindBuffer = g.fn("glBindBuffer", None, u, u)
+        self.glBlitFramebuffer = g.fn("glBlitFramebuffer", None, i, i, i, i, i, i, i, i, u, u)
+        self.glIsEnabled = g.fn("glIsEnabled", ctypes.c_ubyte, u)
+        self.glDisable = g.fn("glDisable", None, u)
+        self.glEnable = g.fn("glEnable", None, u)
+        self.small = {}                     # framebuffers pequeños para reducir en la GPU
+        self.fbo = 0
+        self.size = (0, 0)
+        self.ensure(width, height)
+        # devolver al núcleo nuestro framebuffer y las funciones de OpenGL
+        self.fb_cb = FB_CB(lambda: self.fbo)
+        self.proc_cb = PROC_CB(lambda name: self.gl.get_proc(name))
+        self.buf = None
+
+    def ensure(self, w, h):
+        """Framebuffer al menos de w x h (se rehace si el núcleo sube la resolución)."""
+        if w <= self.size[0] and h <= self.size[1]:
+            return
+        w, h = max(w, 1024, self.size[0]), max(h, 1024, self.size[1])
+        self._make_fbo(w, h)
+        self.size = (w, h)
+
+    def _make_fbo(self, w, h, color_only=False, keep=True):
+        fbo, tex, rb = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+        self.glGenFramebuffers(1, ctypes.byref(fbo))
+        self.glBindFramebuffer(GL_FRAMEBUFFER, fbo.value)
+        self.glGenTextures(1, ctypes.byref(tex))
+        self.glBindTexture(GL_TEXTURE_2D, tex.value)
+        self.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, None)
+        self.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        self.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        self.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex.value, 0)
+        if self.cb.depth and not color_only:
+            self.glGenRenderbuffers(1, ctypes.byref(rb))
+            self.glBindRenderbuffer(GL_RENDERBUFFER, rb.value)
+            if self.cb.stencil:
+                self.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h)
+                self.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb.value)
+            else:
+                self.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h)
+                self.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb.value)
+        st = self.glCheckFramebufferStatus(GL_FRAMEBUFFER)
+        if st != GL_FRAMEBUFFER_COMPLETE:
+            raise RuntimeError(f"framebuffer OpenGL incompleto ({st:#x})")
+        if keep:
+            self.fbo = fbo.value
+        return fbo.value
+
+    def _small_fbo(self, w, h, tag=""):
+        if (w, h, tag) not in self.small:
+            self.small[(w, h, tag)] = self._make_fbo(w, h, color_only=True, keep=False)
+        return self.small[(w, h, tag)]
+
+    def read(self, w, h, max_w=640, max_h=480):
+        """Reduce la imagen en la GPU (mitades sucesivas = promedio exacto, o sea
+        supermuestreo), la pone del derecho y la lee. Devuelve como mucho max_w x max_h."""
+        scissor = self.glIsEnabled(0x0C11)
+        if scissor:
+            self.glDisable(0x0C11)
+        self.glBindBuffer(0x88EB, 0)                    # sin GL_PIXEL_PACK_BUFFER del núcleo
+        src, cw, ch = self.fbo, w, h
+        while cw > 2 * max_w or ch > 2 * max_h:         # mitades mientras sobre mucho
+            nw, nh = max(1, (cw + 1) // 2), max(1, (ch + 1) // 2)
+            dst = self._small_fbo(nw, nh)
+            self.glBindFramebuffer(GL_READ_FRAMEBUFFER, src)
+            self.glBindFramebuffer(0x8CA9, dst)
+            self.glBlitFramebuffer(0, 0, cw, ch, 0, 0, nw, nh, 0x4000, GL_LINEAR)
+            src, cw, ch = dst, nw, nh
+        fw, fh = min(cw, max_w * 2), min(ch, max_h * 2)
+        if (fw, fh) != (cw, ch):
+            fw, fh = max(1, fw), max(1, fh)
+        dst = self._small_fbo(fw, fh, "final")         # distinto del origen: nunca sobre sí mismo
+        self.glBindFramebuffer(GL_READ_FRAMEBUFFER, src)
+        self.glBindFramebuffer(0x8CA9, dst)
+        if self.cb.bottom_left_origin:                  # dar la vuelta: filas de arriba abajo
+            self.glBlitFramebuffer(0, 0, cw, ch, 0, fh, fw, 0, 0x4000, GL_LINEAR)
+        else:
+            self.glBlitFramebuffer(0, 0, cw, ch, 0, 0, fw, fh, 0x4000, GL_LINEAR)
+        n = fw * fh * 4
+        if self.buf is None or len(self.buf) < n:
+            self.buf = ctypes.create_string_buffer(n)
+        self.glBindFramebuffer(GL_READ_FRAMEBUFFER, dst)
+        self.glPixelStorei(GL_PACK_ALIGNMENT, 1)
+        self.glReadPixels(0, 0, fw, fh, GL_RGBA, GL_UNSIGNED_BYTE, self.buf)
+        self.glBindFramebuffer(GL_FRAMEBUFFER, self.fbo)
+        if scissor:
+            self.glEnable(0x0C11)
+        return (self.buf.raw[:n], fw, fh, fw * 4, "gl")
+
+    def destroy(self):
+        self.gl.destroy()
+
+
 class Juego:
     def __init__(self, core_path, game_path, pad, cfg, sysdir, audio_out):
         self.pad = pad
@@ -463,6 +688,11 @@ class Juego:
         self.declared = {}                   # opciones que anuncia el núcleo: clave -> (valores, defecto)
         self.values = {}                     # clave -> valor elegido (bytes)
         self.rate = 44100.0
+        self.hw = None                       # HWRenderer si el núcleo dibuja con OpenGL
+        self.hw_cb = None                    # copia de su retro_hw_render_callback
+        self.hw_reset = self.hw_destroy = None
+        self.fb_cb = FB_CB(lambda: self.hw.fbo if self.hw else 0)
+        self.proc_cb = PROC_CB(lambda name: (self.hw.gl.get_proc(name) if self.hw else 0))
         self.sysdir_b = ctypes.create_string_buffer(_enc(sysdir))
         savedir = os.path.join(base_dir(), "guardados")
         os.makedirs(savedir, exist_ok=True)
@@ -506,6 +736,14 @@ class Juego:
         L.retro_get_system_av_info(ctypes.byref(av))
         self.fps = av.timing.fps or 60.0
         self.rate = av.timing.sample_rate or 44100.0
+        if self.hw_cb is not None:
+            try:
+                self.hw = HWRenderer(self.hw_cb, av.geometry.max_width, av.geometry.max_height)
+            except Exception as e:
+                raise RuntimeError(f"OpenGL no disponible ({e}); elige Beetle PSX en Opciones")
+            print(f"Dibujando con la tarjeta gráfica (OpenGL {self.hw_cb.version_major}.{self.hw_cb.version_minor})")
+            if self.hw_reset:
+                self.hw_reset()
         try:
             L.retro_set_controller_port_device(0, 1)
         except Exception:
@@ -529,16 +767,45 @@ class Juego:
                     return v
             return None
         cfg = self.cfg
-        if "internal_resolution" in k:
-            return first(lambda v: v.startswith(f"{cfg['res3d']}x")) or default
-        if "pgxp_mode" in k:
-            return (first(lambda v: "cpu" in v) if cfg["pgxp"] else first(lambda v: v == "disabled")) or default
-        if "pgxp_vertex" in k or "pgxp_texture" in k:
-            return (first(lambda v: v == "enabled") if cfg["pgxp"] else first(lambda v: v == "disabled")) or default
-        if "dither" in k:
+        import re
+
+        def num(n):        # "4", "4x", "4x(native)"... pero no "16" para el 1
+            return first(lambda v: re.match(rf"^{n}(?!\d)", v) is not None)
+
+        def onoff(on):     # true/false, enabled/disabled, on/off
+            if on:
+                return first(lambda v: v in ("true", "enabled", "on", "yes"))
+            return first(lambda v: v in ("false", "disabled", "off", "no"))
+
+        def pick(v):
+            return v if v is not None else default
+
+        k2 = k.replace("_", "").replace(".", "")
+        if "renderer" in k2:                                   # dibujar con OpenGL
+            return pick(first(lambda v: "opengl" in v or v.endswith("_gl")) or first(lambda v: v == "hardware"))
+        if "resolutionscale" in k2 or "internalresolution" in k2:
+            return pick(num(cfg["res3d"]))
+        if "texturefilter" in k2 or k.endswith("_hw_filter") or k2.endswith("filter") and "texture" in k2:
+            want = {"nearest": ("nearest", "none", "disabled"), "bilinear": ("bilinear",),
+                    "jinc2": ("jinc2", "jinc"), "xbr": ("xbr",)}[cfg["texfiltro"]]
+            return pick(first(lambda v: any(v == w for w in want)) or
+                        first(lambda v: any(v.startswith(w) and "binalpha" not in v for w in want)))
+        if "truecolor" in k2 or k.endswith("_hw_depth"):
+            if "depth" in k2:
+                return pick(first(lambda v: v.startswith("32") if cfg["truecolor"] else v.startswith("16")))
+            return pick(onoff(cfg["truecolor"]))
+        if "msaa" in k2:
+            return pick(num(cfg["msaa"]) if cfg["msaa"] > 1 else (num(1) or onoff(False)))
+        if "pgxpmode" in k2:
+            return pick(first(lambda v: "cpu" in v) if cfg["pgxp"] else first(lambda v: v == "disabled"))
+        if "pgxpenable" in k2 or "pgxptexture" in k2 or "pgxpvertex" in k2:
+            return pick(onoff(cfg["pgxp"]))
+        if "dither" in k2:
+            if "scaled" in k2:                                  # tramado escalado: sólo si se quiere tramado
+                return pick(onoff(cfg["tramado"]))
             if cfg["tramado"]:
-                return first(lambda v: "native" in v or v == "enabled" or v.startswith("1x")) or default
-            return first(lambda v: v == "disabled") or default
+                return pick(first(lambda v: "native" in v or v in ("enabled", "true") or v.startswith("1x")))
+            return pick(first(lambda v: v in ("disabled", "false", "off")))
         return default
 
     def _dump_options(self):
@@ -570,10 +837,27 @@ class Juego:
                 return True
             if cmd == 32:                                    # SET_SYSTEM_AV_INFO
                 av = ctypes.cast(data, ctypes.POINTER(RetroAVInfo))[0]
+                if self.hw:
+                    self.hw.ensure(av.geometry.max_width, av.geometry.max_height)
                 if av.timing.fps > 0:
                     self.fps = av.timing.fps
                 if av.timing.sample_rate > 0:
                     self.rate = av.timing.sample_rate
+                return True
+            if cmd == 14:                                    # SET_HW_RENDER
+                cb = ctypes.cast(data, ctypes.POINTER(RetroHWRender))[0]
+                if cb.context_type not in (1, 3):            # sólo OpenGL / OpenGL core
+                    return False
+                cb.get_current_framebuffer = ctypes.cast(self.fb_cb, ctypes.c_void_p).value
+                cb.get_proc_address = ctypes.cast(self.proc_cb, ctypes.c_void_p).value
+                self.hw_cb = RetroHWRender.from_buffer_copy(cb)
+                self.hw_reset = VOID_CB(cb.context_reset) if cb.context_reset else None
+                self.hw_destroy = VOID_CB(cb.context_destroy) if cb.context_destroy else None
+                return True
+            if cmd == 56:                                    # GET_PREFERRED_HW_RENDER
+                ctypes.cast(data, ctypes.POINTER(ctypes.c_uint))[0] = 3      # OpenGL core
+                return True
+            if cmd == 44:                                    # SET_HW_SHARED_CONTEXT
                 return True
             if cmd == 52:                                    # GET_CORE_OPTIONS_VERSION
                 ctypes.cast(data, ctypes.POINTER(ctypes.c_uint))[0] = 2
@@ -625,7 +909,12 @@ class Juego:
             if cmd == 17:                                    # GET_VARIABLE_UPDATE
                 ctypes.cast(data, ctypes.POINTER(ctypes.c_bool))[0] = False
                 return True
-            if cmd in (8, 11, 35, 37, 55, 69):               # rendimiento, descriptores, mandos, geometría...
+            if cmd == 37:                                    # SET_GEOMETRY
+                if self.hw:
+                    g = ctypes.cast(data, ctypes.POINTER(RetroGeometry))[0]
+                    self.hw.ensure(g.max_width, g.max_height)
+                return True
+            if cmd in (8, 11, 35, 55, 69):                   # rendimiento, descriptores, mandos...
                 return True
         except Exception as e:
             print(f"(aviso del frontend: {e})")
@@ -635,6 +924,12 @@ class Juego:
     def _video(self, data, w, h, pitch):
         if not data:                                         # imagen repetida
             self.new_frame = self.raw is not None
+            return
+        if data == HW_FRAME_VALID:                           # imagen en el framebuffer OpenGL
+            if self.hw:
+                ow, oh, _ = out_size(self.cfg, w, h)
+                self.raw = self.hw.read(w, h, ow, oh)
+                self.new_frame = True
             return
         self.raw = (ctypes.string_at(data, pitch * h), w, h, pitch, self.fmt)
         self.new_frame = True
@@ -711,10 +1006,15 @@ class Juego:
 
     def close(self):
         try:
+            if self.hw and self.hw_destroy:
+                self.hw_destroy()
             self.lib.retro_unload_game()
             self.lib.retro_deinit()
         except Exception:
             pass
+        if self.hw:
+            self.hw.destroy()
+            self.hw = None
         try:   # descargar la DLL para arrancar otro juego desde cero
             import _ctypes
             if os.name == "nt":
@@ -749,7 +1049,11 @@ def out_size(cfg, w, h):
 
 def raw_to_image(raw):
     data, w, h, pitch, fmt = raw
-    return Image.frombuffer("RGB", (w, h), data, "raw", RAW_MODES.get(fmt, "BGRX"), pitch, 1)
+    if fmt in ("gl", "gl_flip"):                             # leído de OpenGL (RGBA)
+        img = Image.frombuffer("RGB", (w, h), data, "raw", "RGBX", pitch, -1 if fmt == "gl_flip" else 1)
+    else:
+        img = Image.frombuffer("RGB", (w, h), data, "raw", RAW_MODES.get(fmt, "BGRX"), pitch, 1)
+    return img if img.mode == "RGB" else img.convert("RGB")
 
 
 def edge_smooth(img):
@@ -1055,11 +1359,19 @@ class Menu:
                font=self.small, fill=(170, 170, 220))
         return img
 
+    OPT_VISIBLE = 10
+
     def render_options(self):
         img, d = self._frame("Opciones de imagen")
         y0 = 40
+        top = min(max(0, self.opt_sel - self.OPT_VISIBLE + 1), len(OPCIONES) - self.OPT_VISIBLE)
+        top = max(0, min(top, self.opt_sel))
+        if len(OPCIONES) > self.OPT_VISIBLE:
+            d.text((MW - 70, 15), f"{self.opt_sel + 1}/{len(OPCIONES)}", font=self.font, fill=(180, 180, 255))
         for i, (key, title, vals, texts, restart) in enumerate(OPCIONES):
-            y = y0 + i * 16
+            if not (top <= i < top + self.OPT_VISIBLE):
+                continue
+            y = y0 + (i - top) * 16
             v = self.cfg.get(key)
             txt = texts[vals.index(v)] if v in vals else str(v)
             if i == self.opt_sel:
@@ -1072,7 +1384,7 @@ class Menu:
         d.rectangle([0, MH - 32, MW, MH], fill=(20, 24, 70))
         d.text((8, MH - 31), "Arriba/Abajo: elegir   Izq/Der: cambiar   B o START: volver",
                font=self.small, fill=(255, 255, 255))
-        d.text((8, MH - 16), "* se aplica al arrancar el juego.  Beetle necesita la BIOS.",
+        d.text((8, MH - 16), "* se aplica al arrancar el juego.  SwanStation y Beetle necesitan la BIOS.",
                font=self.small, fill=(170, 170, 220))
         return img
 
@@ -1133,8 +1445,8 @@ class Menu:
 # ---------------------------------------------------------------------------
 def play(path, resume, cfg, streamer, state, quit_ev, done_ev, bios, args):
     nucleo = cfg["nucleo"]
-    if nucleo == "beetle" and not bios:
-        print("Beetle PSX necesita una BIOS de PS1 y no encontré ninguna: uso PCSX ReARMed.")
+    if nucleo in ("beetle", "swan") and not bios:
+        print("Este emulador necesita una BIOS de PS1 y no encontré ninguna: uso PCSX ReARMed.")
         nucleo = "pcsx"
     core = ensure_core(args.nucleo or NUCLEOS[nucleo][0]) if not args.nucleo else args.nucleo
     sysdir = prepare_system_dir(bios)
