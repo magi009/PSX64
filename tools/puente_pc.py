@@ -145,12 +145,13 @@ class SC64:
 
     def send(self, cid, a0=0, a1=0, data=b""):
         if cid == b"M" and (not self.write_ok or time.time() - self.last_rx > RX_GRACE):
-            return      # la consola no está en el puente: no tocar la memoria del cartucho
+            return False  # la consola no está en el puente: no tocar la memoria del cartucho
         pkt = b"CMD" + cid + struct.pack(">II", a0, a1)
         with self.lock:
             self.ser.write(pkt + data if len(data) < 65536 else pkt)
             if len(data) >= 65536:
                 self.ser.write(data)
+        return True
 
     def call(self, cid, a0=0, a1=0, data=b"", timeout=2.0):
         self.send(cid, a0, a1, data)
@@ -1260,9 +1261,12 @@ class Streamer:
             return False
         off = self.aud_wp % AUD_RING
         first = min(len(data), AUD_RING - off)
-        self.sc.send(b"M", AUD_RING_ADDR + off, first, data[:first])
+        ok = self.sc.send(b"M", AUD_RING_ADDR + off, first, data[:first])
         if first < len(data):
-            self.sc.send(b"M", AUD_RING_ADDR, len(data) - first, data[first:])
+            ok = self.sc.send(b"M", AUD_RING_ADDR, len(data) - first, data[first:]) and ok
+        if not ok:              # no llegó: no avanzar, para que la consola no lea basura
+            self.sc.drop_responses()
+            return True
         self.aud_wp = (self.aud_wp + len(data)) & 0xFFFFFFFF
         self.sc.send(b"M", HDR + 24, 4, struct.pack(">I", self.aud_wp))
         self.sc.drop_responses()
