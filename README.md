@@ -146,5 +146,10 @@ Fase actual: **prueba de velocidad** con una animación de prueba.
 4. El PC muestra cada segundo las imágenes enviadas, las mostradas por la
    consola, los MB/s y los botones pulsados en el mando.
 
-Opciones: `--puerto COM5`, `--listar`, `--max` (sin límite de 60 imágenes/s).
+Juegos: `puente_pc.exe "C:\ruta\juego.cue"` (o arrastra el juego encima del .exe).
+Usa el núcleo libretro PCSX ReARMed (se descarga solo la primera vez). Si pones
+`SCPH1001.BIN` junto al .exe, lo usa como BIOS.
+
+Opciones: `--puerto COM5`, `--listar`, `--colchon N`, `--nucleo otro.dll`,
+`--max` (prueba sin límite de 60 imágenes/s).
 En la consola, L+R+B oculta o muestra la línea de información.
