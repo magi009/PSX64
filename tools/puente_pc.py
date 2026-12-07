@@ -279,6 +279,8 @@ def main():
     ap.add_argument("--puerto", help="puerto serie del SummerCart64 (p. ej. COM5)")
     ap.add_argument("--listar", action="store_true", help="mostrar puertos serie")
     ap.add_argument("--diag", action="store_true", help="mostrar el detalle de la conexión con el SC64")
+    ap.add_argument("--colchon", type=int, default=1,
+                    help="imágenes que el PC puede ir por delante de la consola (1 = mínima latencia, máx. 5)")
     ap.add_argument("--max", action="store_true", help="mandar lo más rápido posible (sin límite de 60/s)")
     args = ap.parse_args()
 
@@ -317,12 +319,19 @@ def main():
     else:
         print(f"SummerCart64 en {dev}")
 
-    state = {"shown": -1, "buttons": 0, "fps": 0, "msgs": 0}
+    state = {"shown": -1, "buttons": 0, "fps": 0, "msgs": 0, "lat_sum": 0.0, "lat_n": 0}
+    sent_at = {}
+    ahead = max(1, min(NSLOTS - 1, args.colchon))
 
     def on_data(dtype, payload):
         if dtype == 0x02 and len(payload) >= 16:
             shown, buttons, stick, fps = struct.unpack(">IIII", payload[:16])
-            state["shown"] = -1 if shown == 0xFFFFFFFF else shown
+            shown = -1 if shown == 0xFFFFFFFF else shown
+            if shown > state["shown"] and shown in sent_at:
+                # retraso: desde que el PC terminó de mandar la imagen hasta que la consola avisó
+                state["lat_sum"] += time.perf_counter() - sent_at[shown]
+                state["lat_n"] += 1
+            state["shown"] = shown
             state["buttons"] = buttons
             state["fps"] = fps
             state["msgs"] += 1
@@ -350,7 +359,7 @@ def main():
                 next_t = max(next_t + period, time.perf_counter() - period)
             # no pisar una casilla que la consola aún no terminó de leer
             t_wait = time.time()
-            while n - state["shown"] > NSLOTS - 1:
+            while n - state["shown"] > ahead:
                 if time.time() - t_wait > 2:
                     print("La consola no responde: ¿está cargada puente.z64?")
                     t_wait = time.time()
@@ -365,6 +374,8 @@ def main():
             else:
                 sc.send(b"M", SLOT0 + slot * SLOT_SIZE, FRAME_BYTES, frames[n % len(frames)])
             sc.send(b"M", HDR, 16, struct.pack(">IIII", MAGIC, n, W, H))
+            sent_at[n] = time.perf_counter()
+            sent_at.pop(n - 64, None)
             sc.drop_responses()
             sent_bytes += FRAME_BYTES + 16
             sent_win += 1
@@ -372,8 +383,11 @@ def main():
             now = time.time()
             if now - t_stat >= 1.0:
                 dt = now - t_stat
-                print(f"enviadas {sent_win / dt:5.1f}/s | mostradas en consola {state['fps']:3d}/s | "
-                      f"USB {sent_bytes / dt / 1e6:5.2f} MB/s | mando: {describe_buttons(state['buttons'])}")
+                lat = (state["lat_sum"] / state["lat_n"] * 1000) if state["lat_n"] else 0
+                state["lat_sum"], state["lat_n"] = 0.0, 0
+                print(f"enviadas {sent_win / dt:5.1f}/s | consola {state['fps']:3d}/s | "
+                      f"USB {sent_bytes / dt / 1e6:5.2f} MB/s | retraso {lat:5.1f} ms | "
+                      f"mando: {describe_buttons(state['buttons'])}")
                 sent_win = 0
                 sent_bytes = 0
                 t_stat = now
