@@ -13,3 +13,5 @@ tools/puente_config.json
 tools/opciones_nucleo.txt
 tools/__pycache__/
 tools/puente_error.txt
+tools/puente_registro.txt
+tools/puente_registro.txt.viejo

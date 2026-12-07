@@ -81,6 +81,9 @@ def open_port(port, strategy, log=None):
 STRATEGIES = ("reset", "reset_rts", "reset_lento", "sin_reset")
 
 
+RX_GRACE = 0.25     # sin estado de la consola en este tiempo, no se escribe en el cartucho
+
+
 class SC64:
     def __init__(self, port, strategy="reset"):
         self.ser = open_port(port, strategy)
@@ -89,6 +92,8 @@ class SC64:
         self.responses = []
         self.resp_cv = threading.Condition()
         self.on_data = None
+        self.write_ok = True
+        self.last_rx = 0.0                  # última noticia de la consola
         self.running = True
         self.reader = threading.Thread(target=self._read_loop, daemon=True)
         self.reader.start()
@@ -133,10 +138,14 @@ class SC64:
             elif ident == b"PKT" and cid == b"U" and len(data) >= 4:
                 dtype = data[0]
                 size = int.from_bytes(data[1:4], "big")
+                if dtype == 0x02:
+                    self.last_rx = time.time()
                 if self.on_data:
                     self.on_data(dtype, data[4:4 + size])
 
     def send(self, cid, a0=0, a1=0, data=b""):
+        if cid == b"M" and (not self.write_ok or time.time() - self.last_rx > RX_GRACE):
+            return      # la consola no está en el puente: no tocar la memoria del cartucho
         pkt = b"CMD" + cid + struct.pack(">II", a0, a1)
         with self.lock:
             self.ser.write(pkt + data if len(data) < 65536 else pkt)
@@ -220,7 +229,7 @@ def probe(dev, verbose=False):
     return None, "no respondió con ninguna estrategia (" + "; ".join(errors) + "). Usa --diag y mándame la salida"
 
 
-def find_port(verbose=False):
+def find_port(verbose=False, quiet=False):
     cands = []
     for p in serial.tools.list_ports.comports():
         desc = f"{p.description} {p.serial_number or ''} {p.product or ''}"
@@ -230,7 +239,8 @@ def find_port(verbose=False):
         sc, msg = probe(dev, verbose)
         if sc:
             return sc, dev
-        print(f"{dev}: {msg}")
+        if not quiet:
+            print(f"{dev}: {msg}")
     return None, None
 
 
@@ -1795,6 +1805,12 @@ def main():
     ap.add_argument("--diag", action="store_true", help="mostrar el detalle de la conexión con el SC64")
     ap.add_argument("--probar", nargs=2, metavar=("NUCLEO", "JUEGO"),
                     help="arrancar un núcleo sin consola y decir qué pasa (diagnóstico)")
+    ap.add_argument("--servicio", action="store_true",
+                    help="en segundo plano, sin ventana: se conecta solo cuando la consola abre el puente")
+    ap.add_argument("--instalar-servicio", action="store_true",
+                    help="arrancar el puente solo (escondido) al entrar a Windows")
+    ap.add_argument("--quitar-servicio", action="store_true", help="quitar el arranque automático")
+    ap.add_argument("--parar", action="store_true", help="parar el puente que está en segundo plano")
     args = ap.parse_args()
     if args.probar:
         core = args.probar[0]
@@ -1814,39 +1830,218 @@ def main():
             print(f"{p.device}: {p.description}  VID={p.vid} PID={p.pid} SN={p.serial_number}")
         return
 
-    if args.puerto:
-        sc, msg = probe(args.puerto, args.diag)
-        if not sc:
-            print(f"{args.puerto}: {msg}")
-            return
-        dev = args.puerto
-    else:
-        sc, dev = find_port(args.diag)
-        if not sc:
-            print("No encontré el SummerCart64.\n")
-            ports = list(serial.tools.list_ports.comports())
-            if not ports:
-                print("Windows no ve NINGÚN puerto serie (COM). Revisa el cable USB (de datos)")
-                print("y el driver FTDI (sc64_drivers.bat, opción 1).")
+    if args.instalar_servicio:
+        install_service()
+        return
+    if args.quitar_servicio:
+        uninstall_service()
+        return
+    if args.parar:
+        print("Parando el puente en segundo plano..." if stop_service() else "No estaba funcionando.")
+        return
+
+    if args.servicio:
+        start_service_mode()
+    if not single_instance():
+        print("El puente ya está funcionando (en segundo plano o en otra ventana).")
+        print("Para pararlo: puente_pc --parar")
+        return
+
+    cfg = load_config()
+    global_quit, done_ev = threading.Event(), threading.Event()
+    done_ev.set()
+    keep_handler = install_close_handler(global_quit, done_ev)   # noqa: F841 (debe seguir vivo)
+    stop_listener(global_quit)
+    import signal
+    signal.signal(signal.SIGINT, lambda *a: global_quit.set())    # Ctrl+C: guardar y salir
+    if not args.servicio:
+        print("Esperando a la consola: enciéndela con 'PSX64 Puente PC' y se conectará sola.")
+        print("(Ctrl+C para salir)\n")
+    try:
+        while not global_quit.is_set():
+            sc, dev = wait_for_console(global_quit, args)
+            if not sc:
+                break
+            lost = run_session(sc, dev, args, cfg, global_quit, done_ev)
+            if args.prueba or not lost:
+                break
+            print("\nLa consola dejó el puente (apagada o en otro juego). Partida guardada.")
+            print("Esperando a que vuelva...\n")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        done_ev.set()
+
+
+# ---------------------------------------------------------------------------
+# Conexión automática ("como un driver")
+# ---------------------------------------------------------------------------
+LINK_TIMEOUT = 2.5          # segundos sin noticias de la consola = ya no está en el puente
+_keep_handles = []
+
+
+def single_instance():
+    """Sólo un puente a la vez (si no, se pelearían por el USB)."""
+    if os.name != "nt":
+        return True
+    k = ctypes.windll.kernel32
+    h = k.CreateMutexW(None, False, "Local\\PSX64Puente")
+    if k.GetLastError() == 183:                       # ERROR_ALREADY_EXISTS
+        return False
+    _keep_handles.append(h)
+    return True
+
+
+STOP_EVENT = "Local\\PSX64PuenteParar"
+
+
+def stop_listener(global_quit):
+    """Permite parar el puente en segundo plano desde fuera (puente_pc --parar)."""
+    if os.name != "nt":
+        return
+    k = ctypes.windll.kernel32
+    k.CreateEventW.restype = ctypes.c_void_p
+    h = k.CreateEventW(None, True, False, STOP_EVENT)
+    if not h:
+        return
+    _keep_handles.append(h)
+
+    def wait():
+        k.WaitForSingleObject(ctypes.c_void_p(h), 0xFFFFFFFF)
+        global_quit.set()
+    threading.Thread(target=wait, daemon=True).start()
+
+
+def stop_service():
+    if os.name != "nt":
+        return False
+    k = ctypes.windll.kernel32
+    k.OpenEventW.restype = ctypes.c_void_p
+    h = k.OpenEventW(0x0002, False, STOP_EVENT)       # EVENT_MODIFY_STATE
+    if not h:
+        return False
+    k.SetEvent(ctypes.c_void_p(h))
+    k.CloseHandle(ctypes.c_void_p(h))
+    return True
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "PSX64 Puente"
+
+
+def service_command():
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--servicio"]
+    return [sys.executable, os.path.abspath(__file__), "--servicio"]
+
+
+def install_service():
+    if os.name != "nt":
+        print("Esto sólo funciona en Windows.")
+        return
+    import subprocess
+    import winreg
+    cmd = subprocess.list2cmdline(service_command())
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, cmd)
+    print("Listo: el puente arrancará solo, escondido, cada vez que entres a Windows.")
+    print(f"Juegos: {find_games_folder()}")
+    stop_service()
+    time.sleep(1.0)
+    subprocess.Popen(service_command(), creationflags=0x00000008 | 0x00000200,   # sin ventana
+                     close_fds=True, cwd=base_dir())
+    print("Y ya está funcionando: enciende la consola con 'PSX64 Puente PC'.")
+
+
+def uninstall_service():
+    if os.name != "nt":
+        print("Esto sólo funciona en Windows.")
+        return
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, RUN_NAME)
+        print("Quitado el arranque automático.")
+    except FileNotFoundError:
+        print("No estaba puesto el arranque automático.")
+    if stop_service():
+        print("Puente en segundo plano parado (partida guardada).")
+
+
+def start_service_mode():
+    """Modo 'driver': sin ventana; lo que se imprime va a puente_registro.txt."""
+    global SERVICE_MODE
+    SERVICE_MODE = True
+    if os.name == "nt":
+        try:
+            hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+            if hwnd:
+                ctypes.windll.user32.ShowWindow(hwnd, 0)       # esconder la ventana
+        except Exception:
+            pass
+    path = os.path.join(base_dir(), "puente_registro.txt")
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > 1 << 20:
+            os.replace(path, path + ".viejo")
+        f = open(path, "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = f
+    except OSError:
+        pass
+    print(time.strftime("\n=== Puente en segundo plano: %Y-%m-%d %H:%M:%S ==="))
+
+
+SERVICE_MODE = False
+
+
+def wait_for_console(global_quit, args):
+    """Espera (sin escribir nada en el cartucho) a que la consola esté en la ROM
+    del puente: ésta manda su estado por USB varias veces por segundo."""
+    said = None
+
+    def say(msg):
+        nonlocal said
+        if msg != said:
+            print(msg)
+            said = msg
+    sc = None
+    while not global_quit.is_set():
+        if sc is None or not sc.reader.is_alive():
+            if sc is not None:
+                sc.close()
+            if args.puerto:
+                sc, _ = probe(args.puerto, args.diag)
+                dev = args.puerto
             else:
-                print("Puertos que ve Windows:")
-                for p in ports:
-                    print(f"  {p.device}: {p.description}  VID={p.vid} PID={p.pid} SN={p.serial_number}")
-                print("\nSi alguno es el SummerCart64, pruébalo con: puente_pc --puerto COMx")
-            return
+                sc, dev = find_port(args.diag, quiet=True)
+            if not sc:
+                say("Esperando al SummerCart64 (cable USB y driver; ver sc64_drivers.bat)...")
+                global_quit.wait(2.0)
+                continue
+            say(f"SummerCart64 en {dev}. Esperando a que la consola abra 'PSX64 Puente PC'...")
+        got = threading.Event()
+        sc.on_data = lambda dt, p: got.set() if dt == 0x02 and len(p) >= 16 else None
+        if got.wait(1.0):
+            print("Consola conectada.")
+            return sc, dev
+    if sc:
+        sc.close()
+    return None, None
+
+
+def run_session(sc, dev, args, cfg, global_quit, done_ev):
+    """Una sesión con la consola. Devuelve True si terminó porque la consola se fue."""
     ok, ver = sc.call(b"V")
     if ok and len(ver) >= 8:
         major, minor, rev = struct.unpack(">HHI", ver[:8])
         print(f"SummerCart64 en {dev}, firmware {major}.{minor}.{rev}")
-    else:
-        print(f"SummerCart64 en {dev}")
-
-    cfg = load_config()
     state = {"shown": -1, "buttons": 0, "sx": 0, "sy": 0, "fps": 0, "msgs": 0, "lat_sum": 0.0, "lat_n": 0}
+    last = {"t": time.time()}
+    sc.write_ok = True
     streamer = Streamer(sc, state, cfg)
 
     def on_data(dtype, payload):
         if dtype == 0x02 and len(payload) >= 16:
+            last["t"] = time.time()
             shown, buttons, stick, fps = struct.unpack(">IIII", payload[:16])
             shown = -1 if shown == 0xFFFFFFFF else shown
             if shown > state["shown"] and shown in streamer.sent_at:
@@ -1861,14 +2056,27 @@ def main():
             state["msgs"] += 1
 
     sc.on_data = on_data
-    quit_ev, done_ev = threading.Event(), threading.Event()
-    keep_handler = install_close_handler(quit_ev, done_ev)   # noqa: F841 (debe seguir vivo)
+    quit_ev = threading.Event()
+    lost = threading.Event()
 
+    def watchdog():
+        while not quit_ev.is_set():
+            if global_quit.is_set():
+                quit_ev.set()
+                break
+            if time.time() - last["t"] > LINK_TIMEOUT or not sc.reader.is_alive():
+                sc.write_ok = False             # dejar de escribir en el cartucho YA
+                lost.set()
+                quit_ev.set()
+                break
+            time.sleep(0.1)
+    threading.Thread(target=watchdog, daemon=True).start()
+    done_ev.clear()
     try:
         if args.prueba:
             print("Animación de prueba. Ctrl+C para terminar.\n")
             test_animation(streamer, state)
-            return
+            return False
         first = None
         if args.juego and not os.path.isdir(args.juego):
             first = (os.path.abspath(args.juego), True)
@@ -1899,20 +2107,19 @@ def main():
                 print(f"Error con el juego: {e}")
                 menu.error = f"No se pudo arrancar: {str(e).splitlines()[0]}"
                 menu.error_until = time.time() + 20
-    except KeyboardInterrupt:
-        pass
     finally:
-        done_ev.set()
+        quit_ev.set()
         streamer.close()
         sc.close()
-
+        done_ev.set()
+    return lost.is_set()
 
 if __name__ == "__main__":
     try:
         main()
     finally:
         # al abrirlo con doble clic, que la ventana no se cierre sin leer el mensaje
-        if getattr(sys, "frozen", False):
+        if getattr(sys, "frozen", False) and not SERVICE_MODE:
             try:
                 input("\nPulsa Enter para cerrar...")
             except EOFError:

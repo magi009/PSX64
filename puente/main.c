@@ -234,15 +234,16 @@ static void waiting_screen(bool usb_ok, bool was_streaming, uint32_t polls)
     graphics_draw_text(fb, 40, 30, "PSX64 - Puente con el PC");
     if (was_streaming) {
         graphics_draw_text(fb, 40, 70, "PC desconectada.");
-        graphics_draw_text(fb, 40, 85, "Tu partida se guardo: abre puente_pc para seguir.");
+        graphics_draw_text(fb, 40, 85, "Tu partida se guardo. Se reconecta sola al volver la PC.");
     } else {
         graphics_draw_text(fb, 40, 70, "Esperando al PC...");
-        graphics_draw_text(fb, 40, 85, "En el PC abre puente_pc (con tus juegos en su carpeta).");
+        graphics_draw_text(fb, 40, 85, "Con el puente automatico instalado se conecta solo;");
+        graphics_draw_text(fb, 40, 100, "si no, abre puente_pc.exe en la PC.");
     }
-    graphics_draw_text(fb, 40, 115, usb_ok ? "USB del SummerCart64: OK" : "USB no disponible");
+    graphics_draw_text(fb, 40, 125, usb_ok ? "USB del SummerCart64: OK" : "USB no disponible");
     char l[64];
     snprintf(l, sizeof(l), "Consultas: %lu", (unsigned long)polls);
-    graphics_draw_text(fb, 40, 130, l);
+    graphics_draw_text(fb, 40, 140, l);
     display_show(fb);
 }
 

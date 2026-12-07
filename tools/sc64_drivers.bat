@@ -162,6 +162,17 @@ function Desinstalar-Drivers {
     Write-Host 'Hecho. Si quedan entradas del SummerCart64, usa tambien la opcion 4.' -ForegroundColor Green
 }
 
+function Puente-Auto([string]$bat) {
+    $f = Join-Path (Get-Location) $bat
+    if (-not (Test-Path $f)) {
+        Write-Host "No encontre $bat en esta carpeta (viene junto a puente_pc.exe)." -ForegroundColor Yellow
+        return
+    }
+    # explorer lo abre SIN administrador: el arranque automatico es de tu usuario
+    Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$f`""
+    Write-Host "Abierto $bat en otra ventana." -ForegroundColor Green
+}
+
 function Abrir-Puente {
     $exe = Join-Path (Get-Location) 'puente_pc.exe'
     if (Test-Path $exe) { Start-Process -FilePath 'cmd.exe' -ArgumentList '/k', "`"$exe`"" }
@@ -181,6 +192,8 @@ while ($true) {
     Write-Host '  5. Desinstalar los drivers FTDI'
     Write-Host '  6. Abrir el Administrador de dispositivos'
     Write-Host '  7. Ejecutar puente_pc.exe'
+    Write-Host '  8. Puente automatico: arranca solo con Windows y se conecta al abrir el puente en la consola'
+    Write-Host '  9. Quitar el puente automatico'
     Write-Host '  0. Salir'
     Write-Host ''
     $op = Read-Host 'Elige una opcion'
@@ -192,6 +205,8 @@ while ($true) {
         '5' { Desinstalar-Drivers; Pausa }
         '6' { Start-Process 'devmgmt.msc' }
         '7' { Abrir-Puente }
+        '8' { Puente-Auto 'puente_automatico_instalar.bat' }
+        '9' { Puente-Auto 'puente_automatico_quitar.bat' }
         '0' { exit }
         default { }
     }

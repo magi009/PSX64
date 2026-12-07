@@ -110,6 +110,8 @@ jobs:
           copy dist\puente_pc.exe paquete\
           copy tools\puente_pc.py paquete\
           copy tools\sc64_drivers.bat paquete\
+          copy tools\puente_automatico_instalar.bat paquete\
+          copy tools\puente_automatico_quitar.bat paquete\
       - name: Probar SwanStation en Windows (OpenGL por software de Mesa)
         continue-on-error: true
         env:
@@ -127,6 +129,20 @@ jobs:
           cp mesa/x64/*.dll .
           ls
           timeout 300 ./puente_pc.exe --probar ./swanstation_libretro.dll disco.cue 2>&1 | grep -v "env  47\|env  17\|env  15\|env  31\|env  55\|Program binary" | head -150
+      - name: Probar el puente automatico (instalar, parar, quitar)
+        shell: bash
+        run: |
+          mkdir auto && cp dist/puente_pc.exe auto/ && cd auto
+          ./puente_pc.exe --instalar-servicio < /dev/null
+          sleep 8
+          reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" //v "PSX64 Puente"
+          tasklist | grep -i puente_pc || (echo "el puente no quedó funcionando"; exit 1)
+          cat puente_registro.txt
+          ./puente_pc.exe < /dev/null | head -5
+          ./puente_pc.exe --quitar-servicio < /dev/null
+          sleep 4
+          if tasklist | grep -i puente_pc; then echo "no se paró"; exit 1; fi
+          cat puente_registro.txt
       - name: Comprobar la sintaxis de PowerShell de sc64_drivers.bat
         shell: powershell
         run: |
