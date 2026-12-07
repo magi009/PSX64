@@ -185,7 +185,8 @@ static inline uint32_t fifo_at(uint32_t i) { return fifo[(fifo_rd + i) & (FIFO_F
  * siguiente bloque: así el sonido no depende de cuánto tarde el bucle principal
  * en traer la imagen o en esperar al RDP. Antes, si el bucle se retrasaba más
  * de ~20 ms, el chip de audio se quedaba sin datos y se oía "sucio". */
-static volatile uint32_t aud_calls;               /* cuántas veces pidió sonido el chip */
+static volatile uint32_t aud_calls;
+static uint32_t aud_frac;                          /* parte fraccionaria de la posición */               /* cuántas veces pidió sonido el chip */
 
 static void audio_fill(short *out, size_t nsamples)
 {
@@ -195,19 +196,32 @@ static void audio_fill(short *out, size_t nsamples)
     uint32_t have = fifo_fill();
     if (!aud_playing && have >= TARGET) aud_playing = true;
 
-    if (aud_playing && have >= n + 4) {
+    if (aud_playing && have >= n + n / 100 + 4) {
         /* ajuste fino del reloj: tomar n-2 .. n+2 muestras de la cola */
-        /* proporcional: hasta ±1% de velocidad (inaudible) según lo lejos del objetivo */
-        int32_t diff = (int32_t)have - (int32_t)TARGET;
-        int32_t adj = diff / (int32_t)MS_FRAMES(3);
-        int32_t lim = (int32_t)n / 100;
+        /* Corrección de reloj suave: se mira el nivel MEDIO de la cola (no el de
+         * cada instante, que salta con cada envío del PC) y se cambia la velocidad
+         * como mucho un 0,5 %, con interpolación lineal entre muestras. */
+        static int32_t avg = -1;
+        if (avg < 0) avg = (int32_t)have << 4;
+        avg += (int32_t)have - (avg >> 4);                 /* media móvil (x16) */
+        int32_t diff = (avg >> 4) - (int32_t)TARGET;
+        int32_t lim = (int32_t)(n << 16) / 200;            /* 0,5 % en 16.16 */
+        int32_t adj = diff * 96;                           /* ganancia suave */
         if (adj > lim) adj = lim;
         if (adj < -lim) adj = -lim;
-        uint32_t take = (uint32_t)((int32_t)n + adj);
-        uint32_t pos = 0, step = (take << 16) / n;   /* 16.16 */
-        for (uint32_t i = 0; i < n; i++, pos += step)
-            buf[i] = fifo_at(pos >> 16);
-        fifo_rd += take;
+        uint32_t step = (1u << 16) + (uint32_t)(adj / (int32_t)n);  /* 16.16 por muestra */
+        uint32_t pos = aud_frac;
+        for (uint32_t i = 0; i < n; i++, pos += step) {
+            uint32_t a = fifo_at(pos >> 16), b = fifo_at((pos >> 16) + 1);
+            int32_t f = (int32_t)(pos & 0xFFFF);
+            int32_t al = (int16_t)(a >> 16), ar = (int16_t)a;
+            int32_t bl = (int16_t)(b >> 16), br = (int16_t)b;
+            int32_t l = al + (((bl - al) * f) >> 16);
+            int32_t r = ar + (((br - ar) * f) >> 16);
+            buf[i] = ((uint32_t)(uint16_t)l << 16) | (uint16_t)r;
+        }
+        fifo_rd += pos >> 16;
+        aud_frac = pos & 0xFFFF;
         last_l = (int16_t)(buf[n - 1] >> 16);
         last_r = (int16_t)buf[n - 1];
         return;

@@ -86,6 +86,14 @@ jobs:
             unzip -o -q ${n}_libretro.so.zip
           done
           ls -la
+      - name: Cada emulador del menú tiene su núcleo
+        run: |
+          cd tools && python3 -c "
+          import sys; sys.argv=['x']; import puente_pc as P
+          emus = [o for o in P.OPCIONES if o[0] == 'nucleo'][0][2]
+          falta = [e for e in emus if e not in P.NUCLEOS]
+          assert not falta, f'faltan núcleos: {falta}'
+          print('núcleos OK:', emus)"
       - name: BIOS y disco de mentira
         run: mkdir -p prueba && cd prueba && python3 ../tools/ci_bios_prueba.py
       - name: SwanStation (OpenGL)

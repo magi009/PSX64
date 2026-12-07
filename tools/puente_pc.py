@@ -124,6 +124,13 @@ class SC64:
         return bytes(buf)
 
     def _read_loop(self):
+        try:
+            self._read_loop2()
+        except Exception as e:           # puerto cerrado o cable quitado: el vigilante se encarga
+            if self.running:
+                print(f"(USB: {e})")
+
+    def _read_loop2(self):
         while self.running:
             head = self._read_exact(8)
             if len(head) < 8:
@@ -268,6 +275,7 @@ import os
 import numpy as np
 
 NUCLEOS = {
+    "swan": ("swanstation_libretro.dll", "SwanStation (tarjeta gráfica, como DuckStation)"),
     "beetle": ("mednafen_psx_libretro.dll", "Beetle PSX (mejor imagen)"),
     "pcsx": ("pcsx_rearmed_libretro.dll", "PCSX ReARMed (más rápido)"),
 }
@@ -861,8 +869,11 @@ class Juego:
             return pick(onoff(cfg["truecolor"]))
         if "msaa" in k2:
             return pick(num(cfg["msaa"]) if cfg["msaa"] > 1 else (num(1) or onoff(False)))
-        if "pgxpmode" in k2:
-            return pick(first(lambda v: "cpu" in v) if cfg["pgxp"] else first(lambda v: v == "disabled"))
+        if "pgxpmode" in k2:     # "memoria" a secas: el modo CPU rompe juegos (p. ej. Castlevania SOTN)
+            return pick(first(lambda v: "memory" in v and "cpu" not in v) if cfg["pgxp"]
+                        else first(lambda v: v == "disabled"))
+        if "pgxpcpu" in k2:
+            return pick(onoff(False))
         if "pgxpenable" in k2 or "pgxptexture" in k2 or "pgxpvertex" in k2:
             return pick(onoff(cfg["pgxp"]))
         if "dither" in k2:
@@ -1653,7 +1664,7 @@ def play(path, resume, cfg, streamer, state, quit_ev, done_ev, bios, args):
     if nucleo in ("beetle", "swan") and not bios:
         print("Este emulador necesita una BIOS de PS1 y no encontré ninguna: uso PCSX ReARMed.")
         nucleo = "pcsx"
-    core = ensure_core(args.nucleo or NUCLEOS[nucleo][0]) if not args.nucleo else args.nucleo
+    core = args.nucleo or ensure_core(NUCLEOS.get(nucleo, NUCLEOS["beetle"])[0])
     sysdir = prepare_system_dir(bios)
     juego = open_game(core, nucleo, path, state, cfg, sysdir, streamer, bios)
     if resume and os.path.exists(juego.state_path):
