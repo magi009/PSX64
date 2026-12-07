@@ -1304,8 +1304,11 @@ class Streamer:
                     img, bits = item[1], 16
                 fmt, w, h, payload = encode(img, bits)
             except Exception as e:
-                print(f"(imagen descartada: {e})")
+                self.bad = getattr(self, "bad", 0) + 1
+                if self.bad in (1, 10) or self.bad % 600 == 0:
+                    print(f"(imagen descartada x{self.bad}: {e})")
                 continue
+            self.bad = 0
             n = self.n
             self.sc.send(b"M", SLOT0 + (n % NSLOTS) * SLOT_SIZE, len(payload), payload)
             self.sc.send(b"M", HDR, 32, struct.pack(">IIIIIIII", MAGIC, n, w, h, fmt,
@@ -1935,8 +1938,15 @@ def autostart_installed():
 
 def launch_background():
     import subprocess
+    # Muy importante: el programa empaquetado se descomprime en una carpeta temporal
+    # que se borra al cerrarse. Si el de fondo hereda estas variables, usaría la
+    # carpeta de ESTE proceso y, al cerrarse éste, se quedaría sin sus archivos
+    # (el fallo "base_library.zip: No such file" de puente_registro.txt).
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("_MEI", "_PYI", "_PYIBoot")) and k not in ("TCL_LIBRARY", "TK_LIBRARY")}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     subprocess.Popen(service_command(), creationflags=0x00000008 | 0x00000200,   # sin ventana
-                     close_fds=True, cwd=base_dir())
+                     close_fds=True, cwd=base_dir(), env=env)
 
 
 def auto_setup():
@@ -2069,6 +2079,17 @@ def start_service_mode():
     except OSError:
         pass
     print(time.strftime("\n=== Puente en segundo plano: %Y-%m-%d %H:%M:%S ==="))
+
+    def selftest():                  # comprobar que se puede preparar una imagen
+        time.sleep(8)
+        try:
+            img = Image.new("RGB", (640, 480), (10, 120, 200))
+            out, bits = process((img.tobytes("raw", "RGBX"), 640, 480, 640 * 4, "gl"), dict(CONFIG_DEFECTO))
+            encode(out, bits)
+            print("Autocomprobación de imagen: OK")
+        except Exception as e:
+            print(f"Autocomprobación de imagen FALLÓ: {e}")
+    threading.Thread(target=selftest, daemon=True).start()
 
 
 SERVICE_MODE = False

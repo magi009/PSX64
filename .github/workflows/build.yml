@@ -136,10 +136,11 @@ jobs:
         run: |
           mkdir auto && cp dist/puente_pc.exe dist/puente_segundo_plano.exe auto/ && cd auto
           ./puente_pc.exe < /dev/null
-          sleep 8
+          sleep 14
           reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" //v "PSX64 Puente"
           tasklist | grep -i puente_segundo_plano || (echo "el puente no quedó funcionando"; exit 1)
           cat puente_registro.txt
+          grep -q "Autocomprobación de imagen: OK" puente_registro.txt || (echo "el de fondo no puede preparar imágenes"; exit 1)
           echo "--- segundo doble clic:"
           ./puente_pc.exe < /dev/null
           echo "--- ventana (pausa el de fondo y lo vuelve a poner):"
