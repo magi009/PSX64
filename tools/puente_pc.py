@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 r"""
-puente_pc - Lado PC del puente PSX64. Un emulador de PS1 (núcleo libretro)
-corre en el PC; cada imagen va a la Analogue 3D por el USB del SummerCart64 y
-el mando de la consola vuelve al PC.
+puente_pc - Lado PC del puente PSX64. Un emulador de PS1 (núcleo libretro:
+Beetle PSX o PCSX ReARMed) corre en el PC; la imagen y el sonido van a la
+Analogue 3D por el USB del SummerCart64 y el mando de la consola vuelve al PC.
 
 Uso:
   puente_pc                     menú con los juegos de la carpeta actual
   puente_pc "C:\juegos\Crash.cue" arranca ese juego (L+R+START: menú)
   puente_pc C:\juegos            menú con los juegos de esa carpeta
-  puente_pc --calidad           imagen de 16 bits (por defecto 8 bits, 60/s)
   puente_pc --prueba            animación de prueba
   puente_pc --puerto COM5 / --listar / --diag
 
+En el menú, START abre las opciones de imagen (se guardan en
+puente_config.json). Las partidas se guardan solas en guardados/.
 En la consola debe estar abierta la ROM puente.z64.
 """
 import argparse
@@ -31,7 +32,9 @@ W, H = 320, 240
 FRAME_BYTES = W * H * 2
 HDR = 0x01000000
 SLOT0 = 0x01001000
-SLOT_SIZE = 0x40000
+SLOT_SIZE = 0xA0000
+AUD_RING_ADDR = 0x01800000
+AUD_RING = 0x10000
 NSLOTS = 6
 MAGIC = 0x50535842  # 'PSXB'
 
@@ -243,14 +246,39 @@ def describe_buttons(raw):
     return " ".join(names) if names else "-"
 
 
+
 # ---------------------------------------------------------------------------
-# Juegos: frontend libretro mínimo (núcleo de PS1 en el PC)
+# Configuración (se guarda junto al programa)
 # ---------------------------------------------------------------------------
 import ctypes
+import json
 import os
 
-NUCLEO_DEFECTO = "pcsx_rearmed_libretro.dll"
-NUCLEO_URL = "https://buildbot.libretro.com/nightly/windows/x86_64/latest/pcsx_rearmed_libretro.dll.zip"
+import numpy as np
+
+NUCLEOS = {
+    "beetle": ("mednafen_psx_libretro.dll", "Beetle PSX (mejor imagen)"),
+    "pcsx": ("pcsx_rearmed_libretro.dll", "PCSX ReARMed (más rápido)"),
+}
+NUCLEO_URL = "https://buildbot.libretro.com/nightly/windows/x86_64/latest/{}.zip"
+
+# (clave, título, valores, textos, se aplica al reiniciar el juego)
+OPCIONES = [
+    ("nucleo", "Emulador", ["beetle", "pcsx"], ["Beetle PSX (mejor imagen)", "PCSX ReARMed (rápido)"], True),
+    ("res3d", "Resolución 3D interna", [1, 2, 4, 8], ["1x (original)", "2x", "4x", "8x"], True),
+    ("pgxp", "3D sin temblores (PGXP)", [False, True], ["No", "Sí"], True),
+    ("tramado", "Tramado de la PS1", [True, False], ["Si (original)", "No (más limpio)"], True),
+    ("salida", "Imagen enviada", ["auto", "320x16", "640x8", "320x8", "640x16"],
+     ["Automática", "320x240 16 bits", "640x240 8 bits", "320x240 8 bits", "640x240 16 bits (lento)"], False),
+    ("escalado", "Escalado en el PC", ["lanczos", "box", "bilinear"],
+     ["Lanczos (nítido)", "Promedio (suave)", "Bilineal"], False),
+    ("fxaa", "Suavizar bordes (FXAA)", [False, True], ["No", "Sí"], False),
+    ("nitidez", "Nitidez extra", [0, 1, 2], ["No", "Poca", "Mucha"], False),
+    ("filtro", "Filtro en la consola", [1, 0], ["Suave (bilineal)", "Nítido (píxeles)"], False),
+    ("colchon", "Fluidez / retraso", [1, 2, 3], ["1 (menos retraso)", "2 (equilibrado)", "3 (más fluido)"], False),
+]
+CONFIG_DEFECTO = {"nucleo": "beetle", "res3d": 2, "pgxp": True, "tramado": False, "salida": "auto",
+                  "escalado": "lanczos", "fxaa": False, "nitidez": 1, "filtro": 1, "colchon": 2}
 
 
 def base_dir():
@@ -259,23 +287,98 @@ def base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def ensure_core(path):
+def config_path():
+    return os.path.join(base_dir(), "puente_config.json")
+
+
+def load_config():
+    cfg = dict(CONFIG_DEFECTO)
+    try:
+        with open(config_path(), "r", encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        with open(config_path(), "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# BIOS: cualquier archivo de 512 KB que sea una BIOS de PS1, se llame como se llame
+# ---------------------------------------------------------------------------
+BIOS_NOMBRES = ["scph1001.bin", "scph5500.bin", "scph5501.bin", "scph5502.bin",
+                "scph7001.bin", "scph101.bin", "scph7502.bin", "SCPH1001.BIN"]
+
+
+def find_bios(dirs):
+    best = None
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            try:
+                if not os.path.isfile(p) or os.path.getsize(p) != 524288:
+                    continue
+                with open(p, "rb") as f:
+                    data = f.read()
+            except OSError:
+                continue
+            if b"Sony Computer Entertainment" not in data:
+                continue
+            us = any(k in n.lower() for k in ("1001", "5501", "7001", "7501", "101"))
+            if best is None or (us and not best[1]):
+                best = (p, us)
+    return best[0] if best else None
+
+
+def prepare_system_dir(bios):
+    """Carpeta 'sistema' con la BIOS copiada con los nombres que buscan los núcleos."""
+    sysd = os.path.join(base_dir(), "sistema")
+    os.makedirs(sysd, exist_ok=True)
+    if bios:
+        with open(bios, "rb") as f:
+            data = f.read()
+        for n in BIOS_NOMBRES:
+            p = os.path.join(sysd, n)
+            try:
+                if not os.path.exists(p) or os.path.getsize(p) != len(data):
+                    with open(p, "wb") as f:
+                        f.write(data)
+            except OSError:
+                pass
+    return sysd
+
+
+def ensure_core(name):
+    path = os.path.join(base_dir(), name)
     if os.path.exists(path):
         return path
-    print(f"No encuentro el núcleo {os.path.basename(path)}. Lo descargo de libretro:")
-    print(f"  {NUCLEO_URL}")
+    url = NUCLEO_URL.format(name)
+    print(f"No encuentro el núcleo {name}. Lo descargo de libretro:\n  {url}")
     import io
     import urllib.request
     import zipfile
-    data = urllib.request.urlopen(NUCLEO_URL, timeout=60).read()
+    data = urllib.request.urlopen(url, timeout=120).read()
     with zipfile.ZipFile(io.BytesIO(data)) as z:
-        name = [n for n in z.namelist() if n.lower().endswith(".dll")][0]
+        dll = [n for n in z.namelist() if n.lower().endswith((".dll", ".so"))][0]
         with open(path, "wb") as f:
-            f.write(z.read(name))
+            f.write(z.read(dll))
     print("  listo.")
     return path
 
 
+# ---------------------------------------------------------------------------
+# libretro
+# ---------------------------------------------------------------------------
 class RetroGameInfo(ctypes.Structure):
     _fields_ = [("path", ctypes.c_char_p), ("data", ctypes.c_void_p),
                 ("size", ctypes.c_size_t), ("meta", ctypes.c_char_p)]
@@ -301,6 +404,34 @@ class RetroAVInfo(ctypes.Structure):
     _fields_ = [("geometry", RetroGeometry), ("timing", RetroTiming)]
 
 
+class RetroVariable(ctypes.Structure):
+    _fields_ = [("key", ctypes.c_char_p), ("value", ctypes.c_void_p)]
+
+
+class RetroOptionValue(ctypes.Structure):
+    _fields_ = [("value", ctypes.c_char_p), ("label", ctypes.c_char_p)]
+
+
+class RetroOptionDefV1(ctypes.Structure):
+    _fields_ = [("key", ctypes.c_char_p), ("desc", ctypes.c_char_p), ("info", ctypes.c_char_p),
+                ("values", RetroOptionValue * 128), ("default_value", ctypes.c_char_p)]
+
+
+class RetroOptionDefV2(ctypes.Structure):
+    _fields_ = [("key", ctypes.c_char_p), ("desc", ctypes.c_char_p), ("desc_categorized", ctypes.c_char_p),
+                ("info", ctypes.c_char_p), ("info_categorized", ctypes.c_char_p),
+                ("category_key", ctypes.c_char_p),
+                ("values", RetroOptionValue * 128), ("default_value", ctypes.c_char_p)]
+
+
+class RetroOptionsV2(ctypes.Structure):
+    _fields_ = [("categories", ctypes.c_void_p), ("definitions", ctypes.POINTER(RetroOptionDefV2))]
+
+
+class RetroOptionsIntl(ctypes.Structure):
+    _fields_ = [("us", ctypes.c_void_p), ("local", ctypes.c_void_p)]
+
+
 ENV_CB = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_uint, ctypes.c_void_p)
 VIDEO_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_size_t)
 AUDIO_CB = ctypes.CFUNCTYPE(None, ctypes.c_int16, ctypes.c_int16)
@@ -315,30 +446,35 @@ N64_TO_RETRO = [(15, 0), (14, 1), (0, 8), (3, 9), (5, 10), (4, 11), (13, 12), (2
                 (1, 2), (12, 3), (11, 4), (10, 5), (9, 6), (8, 7)]
 
 
+def _enc(s):
+    return s.encode("mbcs" if os.name == "nt" else "utf-8")
+
+
 class Juego:
-    def __init__(self, core_path, game_path, pad):
-        import numpy as np
-        self.np = np
-        self.pad = pad                       # dict con "buttons", "sx", "sy"
+    def __init__(self, core_path, game_path, pad, cfg, sysdir, audio_out):
+        self.pad = pad
+        self.cfg = cfg
+        self.audio_out = audio_out           # función(bytes big-endian estéreo 44100)
         self.fmt = 0                         # 0RGB1555 por defecto
-        self.frame = None                    # última imagen convertida (bytes N64)
+        self.raw = None                      # (bytes, w, h, pitch, fmt) del último cuadro
         self.new_frame = False
-        self.maps = {}
         self.keep = []
-        sysdir = base_dir().encode("mbcs" if os.name == "nt" else "utf-8")
+        self.declared = {}                   # opciones que anuncia el núcleo: clave -> (valores, defecto)
+        self.values = {}                     # clave -> valor elegido (bytes)
+        self.rate = 44100.0
+        self.sysdir_b = ctypes.create_string_buffer(_enc(sysdir))
         savedir = os.path.join(base_dir(), "guardados")
         os.makedirs(savedir, exist_ok=True)
-        # bytes que viven tanto como el objeto: el núcleo guarda estos punteros
-        self.sysdir_b = ctypes.create_string_buffer(sysdir)
-        self.savedir_b = ctypes.create_string_buffer(savedir.encode("mbcs" if os.name == "nt" else "utf-8"))
+        self.savedir_b = ctypes.create_string_buffer(_enc(savedir))
+        self.state_path = os.path.join(savedir, os.path.splitext(os.path.basename(game_path))[0] + ".estado")
         self.fps = 60.0
 
         self.lib = ctypes.CDLL(core_path)
         L = self.lib
         self.cb_env = ENV_CB(self._env)
         self.cb_video = VIDEO_CB(self._video)
-        self.cb_audio = AUDIO_CB(lambda l, r: None)
-        self.cb_batch = AUDIO_BATCH_CB(lambda data, frames: frames)
+        self.cb_audio = AUDIO_CB(self._audio1)
+        self.cb_batch = AUDIO_BATCH_CB(self._audio)
         self.cb_poll = POLL_CB(lambda: None)
         self.cb_state = STATE_CB(self._state)
         L.retro_set_environment(self.cb_env)
@@ -354,7 +490,7 @@ class Juego:
         print(f"Núcleo: {info.library_name.decode()} {info.library_version.decode()}")
         gpath = os.path.abspath(game_path)
         gi = RetroGameInfo()
-        gi.path = gpath.encode("mbcs" if os.name == "nt" else "utf-8")
+        gi.path = _enc(gpath)
         if not info.need_fullpath:
             with open(gpath, "rb") as f:
                 blob = f.read()
@@ -364,65 +500,157 @@ class Juego:
             gi.size = len(blob)
         L.retro_load_game.restype = ctypes.c_bool
         if not L.retro_load_game(ctypes.byref(gi)):
-            raise RuntimeError("el núcleo no pudo cargar el juego (prueba con el .cue, .bin, .chd o .pbp del juego)")
+            raise RuntimeError("el núcleo no pudo cargar el juego (¿falta la BIOS? ¿formato?)")
         av = RetroAVInfo()
         L.retro_get_system_av_info(ctypes.byref(av))
         self.fps = av.timing.fps or 60.0
+        self.rate = av.timing.sample_rate or 44100.0
         try:
             L.retro_set_controller_port_device(0, 1)
         except Exception:
             pass
+        self._dump_options()
         print(f"Juego cargado: {os.path.basename(gpath)}  ({self.fps:.2f} cuadros/s)")
+
+    # -- opciones del núcleo --------------------------------------------
+    def _declare(self, key, values, default):
+        if key:
+            self.declared[key] = (values, default)
+
+    def _pick(self, key):
+        """Valor que queremos para una opción del núcleo según la configuración."""
+        values, default = self.declared.get(key, ([], None))
+        k = key.lower()
+
+        def first(pred):
+            for v in values:
+                if pred(v.lower()):
+                    return v
+            return None
+        cfg = self.cfg
+        if "internal_resolution" in k:
+            return first(lambda v: v.startswith(f"{cfg['res3d']}x")) or default
+        if "pgxp_mode" in k:
+            return (first(lambda v: "cpu" in v) if cfg["pgxp"] else first(lambda v: v == "disabled")) or default
+        if "pgxp_vertex" in k or "pgxp_texture" in k:
+            return (first(lambda v: v == "enabled") if cfg["pgxp"] else first(lambda v: v == "disabled")) or default
+        if "dither" in k:
+            if cfg["tramado"]:
+                return first(lambda v: "native" in v or v == "enabled" or v.startswith("1x")) or default
+            return first(lambda v: v == "disabled") or default
+        return default
+
+    def _dump_options(self):
+        try:
+            with open(os.path.join(base_dir(), "opciones_nucleo.txt"), "w", encoding="utf-8") as f:
+                for k, (vals, d) in sorted(self.declared.items()):
+                    v = self.values[k].value.decode() if k in self.values else d
+                    f.write(f"{k} = {v}   (posibles: {' | '.join(vals)})\n")
+        except OSError:
+            pass
 
     def _env(self, cmd, data):
         cmd &= 0xFFFF
-        if cmd == 10:                                    # SET_PIXEL_FORMAT
-            fmt = ctypes.cast(data, ctypes.POINTER(ctypes.c_int))[0]
-            if fmt in (0, 1, 2):
-                self.fmt = fmt
+        try:
+            if cmd == 10:                                    # SET_PIXEL_FORMAT
+                fmt = ctypes.cast(data, ctypes.POINTER(ctypes.c_int))[0]
+                if fmt in (0, 1, 2):
+                    self.fmt = fmt
+                    return True
+                return False
+            if cmd == 3:                                     # GET_CAN_DUPE
+                ctypes.cast(data, ctypes.POINTER(ctypes.c_bool))[0] = True
                 return True
-            return False
-        if cmd == 3:                                     # GET_CAN_DUPE
-            ctypes.cast(data, ctypes.POINTER(ctypes.c_bool))[0] = True
-            return True
-        if cmd == 9:                                     # GET_SYSTEM_DIRECTORY (BIOS)
-            ctypes.cast(data, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(self.sysdir_b)
-            return True
-        if cmd == 31:                                    # GET_SAVE_DIRECTORY
-            ctypes.cast(data, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(self.savedir_b)
-            return True
-        if cmd == 32:                                    # SET_SYSTEM_AV_INFO
-            av = ctypes.cast(data, ctypes.POINTER(RetroAVInfo))[0]
-            if av.timing.fps > 0:
-                self.fps = av.timing.fps
-            return True
-        if cmd in (8, 11, 16, 35, 37):                   # rendimiento, descriptores, opciones, mandos, geometría
-            return True
+            if cmd == 9:                                     # GET_SYSTEM_DIRECTORY (BIOS)
+                ctypes.cast(data, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(self.sysdir_b)
+                return True
+            if cmd == 31:                                    # GET_SAVE_DIRECTORY
+                ctypes.cast(data, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(self.savedir_b)
+                return True
+            if cmd == 32:                                    # SET_SYSTEM_AV_INFO
+                av = ctypes.cast(data, ctypes.POINTER(RetroAVInfo))[0]
+                if av.timing.fps > 0:
+                    self.fps = av.timing.fps
+                if av.timing.sample_rate > 0:
+                    self.rate = av.timing.sample_rate
+                return True
+            if cmd == 52:                                    # GET_CORE_OPTIONS_VERSION
+                ctypes.cast(data, ctypes.POINTER(ctypes.c_uint))[0] = 2
+                return True
+            if cmd == 16:                                    # SET_VARIABLES (formato antiguo)
+                arr = ctypes.cast(data, ctypes.POINTER(RetroVariable))
+                i = 0
+                while arr[i].key:
+                    desc = ctypes.cast(arr[i].value, ctypes.c_char_p).value or b""
+                    vals = desc.decode(errors="ignore").split(";", 1)[-1].strip().split("|")
+                    self._declare(arr[i].key.decode(), vals, vals[0] if vals else None)
+                    i += 1
+                return True
+            if cmd in (53, 54):                              # SET_CORE_OPTIONS (v1) / INTL
+                ptr = data
+                if cmd == 54:
+                    ptr = ctypes.cast(data, ctypes.POINTER(RetroOptionsIntl))[0].us
+                arr = ctypes.cast(ptr, ctypes.POINTER(RetroOptionDefV1))
+                i = 0
+                while arr[i].key:
+                    d = arr[i]
+                    vals = [v.value.decode() for v in d.values if v.value]
+                    self._declare(d.key.decode(), vals, d.default_value.decode() if d.default_value else None)
+                    i += 1
+                return True
+            if cmd in (67, 68):                              # SET_CORE_OPTIONS_V2 / INTL
+                ptr = data
+                if cmd == 68:
+                    ptr = ctypes.cast(data, ctypes.POINTER(RetroOptionsIntl))[0].us
+                opts = ctypes.cast(ptr, ctypes.POINTER(RetroOptionsV2))[0]
+                arr = opts.definitions
+                i = 0
+                while arr[i].key:
+                    d = arr[i]
+                    vals = [v.value.decode() for v in d.values if v.value]
+                    self._declare(d.key.decode(), vals, d.default_value.decode() if d.default_value else None)
+                    i += 1
+                return True
+            if cmd == 15:                                    # GET_VARIABLE
+                var = ctypes.cast(data, ctypes.POINTER(RetroVariable))[0]
+                key = var.key.decode() if var.key else ""
+                if key not in self.values:
+                    v = self._pick(key)
+                    if v is None:
+                        return False
+                    self.values[key] = ctypes.create_string_buffer(v.encode())
+                ctypes.cast(data, ctypes.POINTER(RetroVariable))[0].value = ctypes.addressof(self.values[key])
+                return True
+            if cmd == 17:                                    # GET_VARIABLE_UPDATE
+                ctypes.cast(data, ctypes.POINTER(ctypes.c_bool))[0] = False
+                return True
+            if cmd in (8, 11, 35, 37, 55, 69):               # rendimiento, descriptores, mandos, geometría...
+                return True
+        except Exception as e:
+            print(f"(aviso del frontend: {e})")
         return False
 
+    # -- imagen, sonido, mando --------------------------------------------
     def _video(self, data, w, h, pitch):
-        if not data:                                     # imagen repetida
-            self.new_frame = self.frame is not None
+        if not data:                                         # imagen repetida
+            self.new_frame = self.raw is not None
             return
-        np = self.np
-        key = (w, h)
-        if key not in self.maps:
-            ys = (np.arange(H) * h // H).astype(np.intp)
-            xs = (np.arange(W) * w // W).astype(np.intp)
-            self.maps[key] = np.ix_(ys, xs)
-        idx = self.maps[key]
-        raw = np.ctypeslib.as_array((ctypes.c_uint8 * (pitch * h)).from_address(data)).reshape(h, pitch)
-        if self.fmt == 1:
-            px = raw.view(np.uint32)[:, :w][idx]
-            r = (px >> 16) & 255; g = (px >> 8) & 255; b = px & 255
-        elif self.fmt == 2:
-            px = raw.view(np.uint16)[:, :w][idx].astype(np.uint32)
-            r = (px >> 11) << 3; g = ((px >> 5) & 63) << 2; b = (px & 31) << 3
-        else:
-            px = raw.view(np.uint16)[:, :w][idx].astype(np.uint32)
-            r = ((px >> 10) & 31) << 3; g = ((px >> 5) & 31) << 3; b = (px & 31) << 3
-        self.frame = np.dstack((r, g, b)).astype(np.uint8)   # (240, 320, 3)
+        self.raw = (ctypes.string_at(data, pitch * h), w, h, pitch, self.fmt)
         self.new_frame = True
+
+    def _audio(self, data, frames):
+        if frames:
+            b = np.frombuffer(ctypes.string_at(data, frames * 4), dtype="<i2")
+            if abs(self.rate - 44100.0) > 1:
+                n_out = int(round(frames * 44100.0 / self.rate))
+                src = b.reshape(-1, 2).astype(np.float32)
+                x = np.linspace(0, frames - 1, n_out)
+                b = np.stack([np.interp(x, np.arange(frames), src[:, c]) for c in (0, 1)], 1).astype(np.int16).ravel()
+            self.audio_out(b.astype(">i2").tobytes())
+        return frames
+
+    def _audio1(self, l, r):
+        self.audio_out(struct.pack(">hh", l, r))
 
     def _state(self, port, device, index, id_):
         if port != 0:
@@ -430,7 +658,7 @@ class Juego:
         device &= 0xFF
         raw = self.pad.get("buttons", 0)
         sx, sy = self.pad.get("sx", 0), self.pad.get("sy", 0)
-        if device == 1:                                  # JOYPAD
+        if device == 1:                                      # JOYPAD
             pressed = 0
             for bit, rid in N64_TO_RETRO:
                 if (raw >> bit) & 1:
@@ -439,13 +667,43 @@ class Juego:
             if sy < -40: pressed |= 1 << 5
             if sx < -40: pressed |= 1 << 6
             if sx > 40: pressed |= 1 << 7
-            if id_ == 256:                               # máscara completa
+            if id_ == 256:
                 return pressed
             return 1 if (pressed >> id_) & 1 else 0
-        if device == 5 and index == 0:                   # ANALOG, stick izquierdo
+        if device == 5 and index == 0:                       # ANALOG, stick izquierdo
             v = sx if id_ == 0 else -sy
             return max(-32767, min(32767, v * 400))
         return 0
+
+    # -- partidas guardadas ---------------------------------------------
+    def save_state(self):
+        try:
+            self.lib.retro_serialize_size.restype = ctypes.c_size_t
+            self.lib.retro_serialize.restype = ctypes.c_bool
+            n = self.lib.retro_serialize_size()
+            if not n:
+                return False
+            buf = ctypes.create_string_buffer(n)
+            if not self.lib.retro_serialize(buf, ctypes.c_size_t(n)):
+                return False
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(buf.raw)
+            os.replace(tmp, self.state_path)
+            return True
+        except Exception as e:
+            print(f"No se pudo guardar la partida: {e}")
+            return False
+
+    def load_state(self):
+        try:
+            with open(self.state_path, "rb") as f:
+                blob = f.read()
+            self.lib.retro_unserialize.restype = ctypes.c_bool
+            buf = ctypes.create_string_buffer(blob, len(blob))
+            return bool(self.lib.retro_unserialize(buf, ctypes.c_size_t(len(blob))))
+        except OSError:
+            return False
 
     def run_frame(self):
         self.lib.retro_run()
@@ -456,88 +714,186 @@ class Juego:
             self.lib.retro_deinit()
         except Exception:
             pass
-        # descargar la DLL para poder arrancar otro juego desde cero
-        try:
+        try:   # descargar la DLL para arrancar otro juego desde cero
+            import _ctypes
             if os.name == "nt":
-                import _ctypes
                 _ctypes.FreeLibrary(self.lib._handle)
             else:
-                import _ctypes
                 _ctypes.dlclose(self.lib._handle)
         except Exception:
             pass
 
 
+def state_path_for(game_path):
+    return os.path.join(base_dir(), "guardados", os.path.splitext(os.path.basename(game_path))[0] + ".estado")
 
 # ---------------------------------------------------------------------------
-# Imagen -> formato de la consola
+# Imagen: cuadro del núcleo -> filtros -> formato de la consola
 # ---------------------------------------------------------------------------
-import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+RAW_MODES = {1: "BGRX", 2: "BGR;16", 0: "BGR;15"}
+RESAMPLE = {"lanczos": Image.LANCZOS, "box": Image.BOX, "bilinear": Image.BILINEAR}
 
 
-def encode(rgb, mode):
-    """rgb: (240, 320, 3) uint8. Devuelve (formato, bytes) para la consola.
-    mode 8: paleta de 256 colores + índices (la consola la pinta con el RDP)
-    mode 16: RGBA5551 directo (más fiel, el doble de datos)"""
-    if mode == 16:
-        c = rgb.astype(np.uint16)
+def out_size(cfg, w, h):
+    """Tamaño y bits de la imagen que va a la consola."""
+    mode = cfg["salida"]
+    if mode == "auto":
+        base_w = w / max(1, cfg["res3d"]) if cfg["nucleo"] == "beetle" else w
+        mode = "640x8" if base_w > 400 else "320x16"
+    ow = 640 if mode.startswith("640") else 320
+    bits = 8 if mode.endswith("x8") else 16
+    return ow, 240, bits
+
+
+def raw_to_image(raw):
+    data, w, h, pitch, fmt = raw
+    return Image.frombuffer("RGB", (w, h), data, "raw", RAW_MODES.get(fmt, "BGRX"), pitch, 1)
+
+
+def edge_smooth(img):
+    """Suavizado de bordes tipo FXAA: mezcla sólo donde hay un borde con contraste."""
+    a = np.asarray(img, dtype=np.float32)
+    lum = a @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    p = np.pad(lum, 1, mode="edge")
+    n, s, w_, e = p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:]
+    lmax = np.maximum.reduce([lum, n, s, w_, e])
+    lmin = np.minimum.reduce([lum, n, s, w_, e])
+    edge = (lmax - lmin) > np.maximum(24.0, lmax * 0.12)
+    ap = np.pad(a, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    avg = (ap[:-2, 1:-1] + ap[2:, 1:-1] + ap[1:-1, :-2] + ap[1:-1, 2:]) * 0.25
+    out = np.where(edge[..., None], a * 0.5 + avg * 0.5, a)
+    return Image.fromarray(out.clip(0, 255).astype(np.uint8), "RGB")
+
+
+def process(raw, cfg):
+    img = raw_to_image(raw)
+    ow, oh, bits = out_size(cfg, img.width, img.height)
+    if img.size != (ow, oh):
+        # supermuestreo: promediar bloques enteros (rápido) y terminar con el filtro elegido
+        k = min(img.width // ow, img.height // oh)
+        if k >= 2:
+            img = img.reduce(k)
+        if img.size != (ow, oh):
+            img = img.resize((ow, oh), RESAMPLE.get(cfg["escalado"], Image.LANCZOS))
+    if cfg["fxaa"]:
+        img = edge_smooth(img)
+    if cfg["nitidez"]:
+        img = img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=60 * cfg["nitidez"], threshold=2))
+    return img, bits
+
+
+def encode(img, bits):
+    """Devuelve (formato, ancho, alto, bytes) para la consola."""
+    w, h = img.size
+    if bits == 16:
+        c = np.asarray(img, dtype=np.uint16)
         px = ((c[..., 0] >> 3) << 11) | ((c[..., 1] >> 3) << 6) | ((c[..., 2] >> 3) << 1) | 1
-        return 0, px.astype(">u2").tobytes()
-    from PIL import Image
-    img = Image.fromarray(rgb, "RGB").quantize(colors=256, method=Image.Quantize.FASTOCTREE)
-    idx = img.tobytes()
-    pal = (img.getpalette() or [])[:768]
+        return 0, w, h, px.astype(">u2").tobytes()
+    q = img.quantize(colors=256, method=Image.Quantize.FASTOCTREE)
+    pal = (q.getpalette() or [])[:768]
     pal += [0] * (768 - len(pal))
     p = np.array(pal, dtype=np.uint16).reshape(256, 3)
     tl = ((p[:, 0] >> 3) << 11) | ((p[:, 1] >> 3) << 6) | ((p[:, 2] >> 3) << 1) | 1
-    return 1, tl.astype(">u2").tobytes() + idx
+    return 1, w, h, tl.astype(">u2").tobytes() + q.tobytes()
 
 
 class Streamer:
-    """Manda a la consola siempre la imagen más reciente, sin pisar casillas
-    que aún no ha leído. Si la consola va atrasada, las imágenes viejas se
-    descartan (el juego no se frena ni acumula retraso)."""
+    """Manda a la consola la imagen más reciente (sin pisar casillas que aún
+    no ha leído; las viejas se descartan) y el sonido, de forma continua."""
 
-    def __init__(self, sc, state, mode, ahead):
-        self.sc, self.state, self.mode, self.ahead = sc, state, mode, ahead
+    def __init__(self, sc, state, cfg):
+        self.sc, self.state, self.cfg = sc, state, cfg
         self.cv = threading.Condition()
-        self.latest = None
+        self.latest = None                   # ("raw", tupla) o ("img", PIL.Image)
+        self.audio = bytearray()
+        self.aud_wp = 0
         self.stop = False
         self.n = 0
+        self.last_hdr = (0, W, H, 0)
         self.sent = self.bytes = self.dropped = 0
         self.sent_at = {}
         self.th = threading.Thread(target=self._run, daemon=True)
         self.th.start()
 
-    def submit(self, rgb):
+    def submit_raw(self, raw):
+        self._submit(("raw", raw))
+
+    def submit_img(self, img):
+        self._submit(("img", img))
+
+    def _submit(self, item):
         with self.cv:
             if self.latest is not None:
                 self.dropped += 1
-            self.latest = rgb
+            self.latest = item
             self.cv.notify()
 
+    def add_audio(self, data):
+        with self.cv:
+            self.audio += data
+            if len(self.audio) > 44100:      # más de 250 ms pendientes: descartar lo viejo
+                del self.audio[:len(self.audio) - 17640]
+            self.cv.notify()
+
+    def clear_audio(self):
+        with self.cv:
+            self.audio.clear()
+
+    def _flush_audio(self):
+        with self.cv:
+            data = bytes(self.audio[:len(self.audio) & ~3])
+            del self.audio[:len(data)]
+        if not data:
+            return False
+        off = self.aud_wp % AUD_RING
+        first = min(len(data), AUD_RING - off)
+        self.sc.send(b"M", AUD_RING_ADDR + off, first, data[:first])
+        if first < len(data):
+            self.sc.send(b"M", AUD_RING_ADDR, len(data) - first, data[first:])
+        self.aud_wp = (self.aud_wp + len(data)) & 0xFFFFFFFF
+        self.sc.send(b"M", HDR + 24, 4, struct.pack(">I", self.aud_wp))
+        self.sc.drop_responses()
+        return True
+
     def _run(self):
-        warned = time.time()
+        warned = 0.0
         while True:
             with self.cv:
-                while self.latest is None and not self.stop:
-                    self.cv.wait(0.1)
+                while self.latest is None and len(self.audio) < 2940 and not self.stop:
+                    self.cv.wait(0.01)
                 if self.stop:
                     return
+            if len(self.audio) >= 4:
+                self._flush_audio()
+            if self.latest is None:
+                continue
             t0 = time.time()
-            while self.n - self.state["shown"] > self.ahead and not self.stop:
+            while self.n - self.state["shown"] > self.cfg["colchon"] and not self.stop:
+                if len(self.audio) >= 2940:
+                    self._flush_audio()      # el sonido no espera a la imagen
                 if time.time() - t0 > 3 and time.time() - warned > 3:
                     print("La consola no responde: ¿está abierta puente.z64?")
                     warned = time.time()
-                time.sleep(0.0005)
+                time.sleep(0.001)
             with self.cv:
-                rgb, self.latest = self.latest, None
-            if rgb is None:
+                item, self.latest = self.latest, None
+            if item is None:
                 continue
-            fmt, payload = encode(rgb, self.mode)
+            try:
+                if item[0] == "raw":
+                    img, bits = process(item[1], self.cfg)
+                else:
+                    img, bits = item[1], 16
+                fmt, w, h, payload = encode(img, bits)
+            except Exception as e:
+                print(f"(imagen descartada: {e})")
+                continue
             n = self.n
             self.sc.send(b"M", SLOT0 + (n % NSLOTS) * SLOT_SIZE, len(payload), payload)
-            self.sc.send(b"M", HDR, 20, struct.pack(">IIIII", MAGIC, n, W, H, fmt))
+            self.sc.send(b"M", HDR, 32, struct.pack(">IIIIIIII", MAGIC, n, w, h, fmt,
+                                                     int(self.cfg["filtro"]), self.aud_wp, 0))
             self.sc.drop_responses()
             self.sent_at[n] = time.perf_counter()
             self.sent_at.pop(n - 64, None)
@@ -564,7 +920,6 @@ B_L, B_R = 5, 4
 
 
 def pad_bits(state):
-    """Botones de la N64 con el stick convertido en cruceta."""
     raw = state.get("buttons", 0)
     sx, sy = state.get("sx", 0), state.get("sy", 0)
     if sy > 40: raw |= 1 << B_UP
@@ -579,8 +934,37 @@ def hotkey_menu(state):
     return all((raw >> b) & 1 for b in (B_L, B_R, B_START))
 
 
+class PadReader:
+    """Pulsaciones nuevas, con repetición al mantener arriba/abajo/izq/der."""
+
+    def __init__(self, state):
+        self.state = state
+        self.prev = pad_bits(state)
+        self.hold = {}
+
+    def poll(self):
+        cur = pad_bits(self.state)
+        now = time.time()
+        pressed = cur & ~self.prev
+        for b in (B_UP, B_DOWN, B_LEFT, B_RIGHT):
+            if (cur >> b) & 1:
+                if (pressed >> b) & 1:
+                    self.hold[b] = now + 0.35
+                elif now >= self.hold.get(b, now + 1):
+                    pressed |= 1 << b
+                    self.hold[b] = now + 0.08
+        self.prev = cur
+        return pressed
+
+    def wait_release(self):
+        t0 = time.time()
+        while pad_bits(self.state) & ((1 << B_A) | (1 << B_B) | (1 << B_START)) and time.time() - t0 < 3:
+            time.sleep(0.01)
+        self.prev = pad_bits(self.state)
+
+
 # ---------------------------------------------------------------------------
-# Menú de juegos (lo dibuja el PC; la consola lo muestra como una imagen más)
+# Menú (lo dibuja el PC; la consola lo muestra como una imagen más)
 # ---------------------------------------------------------------------------
 EXTS = (".cue", ".chd", ".pbp", ".iso", ".m3u", ".img", ".ccd", ".mds", ".bin")
 
@@ -615,111 +999,165 @@ def list_games(folder):
     return out
 
 
+def _font(size):
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+MW, MH = 640, 240     # el menú se dibuja a la resolución de la pantalla de la consola
+
+
 class Menu:
-    VISIBLE = 13
+    VISIBLE = 11
 
-    def __init__(self, folder):
-        from PIL import ImageFont
-        self.folder = folder
-        try:
-            self.font = ImageFont.load_default(size=13)
-            self.big = ImageFont.load_default(size=16)
-        except TypeError:
-            self.font = self.big = ImageFont.load_default()
-        self.sel = 0
-        self.top = 0
+    def __init__(self, folder, cfg, bios):
+        self.folder, self.cfg, self.bios = folder, cfg, bios
+        self.font = _font(14)
+        self.big = _font(18)
+        self.small = _font(12)
+        self.sel = self.top = 0
+        self.opt_sel = 0
 
-    def render(self, games, msg):
-        from PIL import Image, ImageDraw
-        img = Image.new("RGB", (W, H), (12, 16, 48))
+    def _frame(self, title):
+        img = Image.new("RGB", (MW, MH), (12, 16, 48))
         d = ImageDraw.Draw(img)
-        d.rectangle([0, 12, W, 32], fill=(30, 40, 110))
-        d.text((8, 14), "PSX64 - Elige un juego", font=self.big, fill=(255, 255, 255))
-        if not games:
-            d.text((10, 50), "No hay juegos en esta carpeta:", font=self.font, fill=(255, 220, 120))
-            d.text((10, 68), self.folder[-46:], font=self.font, fill=(200, 200, 200))
-            d.text((10, 96), "Pon ahí los .cue/.bin, .chd o .pbp", font=self.font, fill=(200, 200, 200))
-            d.text((10, 112), "y vuelve a abrir puente_pc.", font=self.font, fill=(200, 200, 200))
-        y0 = 38
-        for i in range(self.top, min(len(games), self.top + self.VISIBLE)):
-            y = y0 + (i - self.top) * 14
-            name = os.path.splitext(games[i])[0]
-            if len(name) > 44:
-                name = name[:43] + "…"
-            if i == self.sel:
-                d.rectangle([4, y - 1, W - 5, y + 13], fill=(240, 200, 40))
-                d.text((10, y), name, font=self.font, fill=(0, 0, 0))
-            else:
-                d.text((10, y), name, font=self.font, fill=(230, 230, 230))
-        if len(games) > self.VISIBLE:
-            d.text((W - 60, 22 - 8), f"{self.sel + 1}/{len(games)}", font=self.font, fill=(180, 180, 255))
-        bios = "BIOS: SCPH1001" if os.path.exists(os.path.join(base_dir(), "SCPH1001.BIN")) \
-            or os.path.exists(os.path.join(base_dir(), "scph1001.bin")) else "BIOS: simulada"
-        d.rectangle([0, H - 30, W, H], fill=(20, 24, 70))
-        d.text((6, H - 28), msg or "A: jugar   Arriba/Abajo   L/R: página", font=self.font, fill=(255, 255, 255))
-        d.text((6, H - 15), f"{bios}   En juego: L+R+START = menu", font=self.font, fill=(170, 170, 220))
-        return np.asarray(img, dtype=np.uint8)
+        d.rectangle([0, 11, MW, 34], fill=(30, 40, 110))
+        d.text((10, 13), title, font=self.big, fill=(255, 255, 255))
+        return img, d
 
-    def run(self, streamer, state):
+    def render_list(self, games):
+        img, d = self._frame("PSX64 - Elige un juego")
+        if not games:
+            d.text((14, 50), "No hay juegos en esta carpeta:", font=self.font, fill=(255, 220, 120))
+            d.text((14, 70), self.folder[-80:], font=self.small, fill=(200, 200, 200))
+            d.text((14, 95), "Pon ahí los .cue/.bin, .chd o .pbp y vuelve a abrir puente_pc.",
+                   font=self.font, fill=(200, 200, 200))
+        y0 = 40
+        for i in range(self.top, min(len(games), self.top + self.VISIBLE)):
+            y = y0 + (i - self.top) * 15
+            name = os.path.splitext(games[i])[0]
+            saved = os.path.exists(state_path_for(games[i]))
+            label = ("> " if saved else "  ") + (name if len(name) <= 70 else name[:69] + "...")
+            if i == self.sel:
+                d.rectangle([6, y - 1, MW - 7, y + 14], fill=(240, 200, 40))
+                d.text((10, y), label, font=self.font, fill=(0, 0, 0))
+            else:
+                d.text((10, y), label, font=self.font, fill=(230, 230, 230))
+        if len(games) > self.VISIBLE:
+            d.text((MW - 70, 15), f"{self.sel + 1}/{len(games)}", font=self.font, fill=(180, 180, 255))
+        bios = f"BIOS: {os.path.basename(self.bios)}" if self.bios else "BIOS: no encontrada"
+        d.rectangle([0, MH - 32, MW, MH], fill=(20, 24, 70))
+        d.text((8, MH - 31), "A: jugar (continua la partida)   B: desde el inicio   START: opciones   L/R: página",
+               font=self.small, fill=(255, 255, 255))
+        d.text((8, MH - 16), f"{bios}   >: tiene partida guardada   En juego: L+R+START = menu",
+               font=self.small, fill=(170, 170, 220))
+        return img
+
+    def render_options(self):
+        img, d = self._frame("Opciones de imagen")
+        y0 = 40
+        for i, (key, title, vals, texts, restart) in enumerate(OPCIONES):
+            y = y0 + i * 16
+            v = self.cfg.get(key)
+            txt = texts[vals.index(v)] if v in vals else str(v)
+            if i == self.opt_sel:
+                d.rectangle([6, y - 1, MW - 7, y + 14], fill=(240, 200, 40))
+                col = (0, 0, 0)
+            else:
+                col = (230, 230, 230)
+            d.text((12, y), title + ("*" if restart else ""), font=self.font, fill=col)
+            d.text((330, y), f"<  {txt}  >", font=self.font, fill=col)
+        d.rectangle([0, MH - 32, MW, MH], fill=(20, 24, 70))
+        d.text((8, MH - 31), "Arriba/Abajo: elegir   Izq/Der: cambiar   B o START: volver",
+               font=self.small, fill=(255, 255, 255))
+        d.text((8, MH - 16), "* se aplica al arrancar el juego.  Beetle necesita la BIOS.",
+               font=self.small, fill=(170, 170, 220))
+        return img
+
+    def run(self, streamer, state, quit_ev):
+        """Devuelve (ruta, continuar) o None si hay que salir."""
         games = list_games(self.folder)
-        prev = pad_bits(state)
-        hold_t = {}
+        pad = PadReader(state)
+        pad.wait_release()
+        streamer.clear_audio()
+        in_opts = False
         last_send = 0.0
         dirty = True
-        msg = ""
-        # no arrancar un juego con la A que aún esté pulsada al volver
-        while (pad_bits(state) >> B_A) & 1 or hotkey_menu(state):
-            time.sleep(0.02)
-        prev = pad_bits(state)
-        while True:
-            cur = pad_bits(state)
+        while not quit_ev.is_set():
+            p = pad.poll()
+            if in_opts:
+                n = len(OPCIONES)
+                if (p >> B_UP) & 1: self.opt_sel = (self.opt_sel - 1) % n; dirty = True
+                if (p >> B_DOWN) & 1: self.opt_sel = (self.opt_sel + 1) % n; dirty = True
+                step = (1 if (p >> B_RIGHT) & 1 or (p >> B_A) & 1 else 0) - (1 if (p >> B_LEFT) & 1 else 0)
+                if step:
+                    key, _, vals, _, _ = OPCIONES[self.opt_sel]
+                    cur = self.cfg.get(key)
+                    i = vals.index(cur) if cur in vals else 0
+                    self.cfg[key] = vals[(i + step) % len(vals)]
+                    save_config(self.cfg)
+                    dirty = True
+                if (p >> B_B) & 1 or (p >> B_START) & 1:
+                    in_opts = False
+                    dirty = True
+            else:
+                if games:
+                    old = self.sel
+                    if (p >> B_UP) & 1: self.sel = (self.sel - 1) % len(games)
+                    if (p >> B_DOWN) & 1: self.sel = (self.sel + 1) % len(games)
+                    if (p >> B_L) & 1 or (p >> B_LEFT) & 1: self.sel = max(0, self.sel - self.VISIBLE)
+                    if (p >> B_R) & 1 or (p >> B_RIGHT) & 1: self.sel = min(len(games) - 1, self.sel + self.VISIBLE)
+                    if self.sel < self.top: self.top = self.sel
+                    if self.sel >= self.top + self.VISIBLE: self.top = self.sel - self.VISIBLE + 1
+                    if self.sel != old: dirty = True
+                    if (p >> B_A) & 1:
+                        return os.path.join(self.folder, games[self.sel]), True
+                    if (p >> B_B) & 1:
+                        return os.path.join(self.folder, games[self.sel]), False
+                if (p >> B_START) & 1:
+                    in_opts = True
+                    dirty = True
             now = time.time()
-            pressed = cur & ~prev
-            for b in (B_UP, B_DOWN):            # repetición al mantener
-                if (cur >> b) & 1:
-                    if (pressed >> b) & 1:
-                        hold_t[b] = now + 0.35
-                    elif now >= hold_t.get(b, now + 1):
-                        pressed |= 1 << b
-                        hold_t[b] = now + 0.08
-            prev = cur
-            if games:
-                old = self.sel
-                if (pressed >> B_UP) & 1: self.sel = (self.sel - 1) % len(games)
-                if (pressed >> B_DOWN) & 1: self.sel = (self.sel + 1) % len(games)
-                if (pressed >> B_L) & 1: self.sel = max(0, self.sel - self.VISIBLE)
-                if (pressed >> B_R) & 1: self.sel = min(len(games) - 1, self.sel + self.VISIBLE)
-                if self.sel < self.top: self.top = self.sel
-                if self.sel >= self.top + self.VISIBLE: self.top = self.sel - self.VISIBLE + 1
-                if self.sel != old: dirty = True
-                if (pressed >> B_A) & 1:
-                    return os.path.join(self.folder, games[self.sel])
             if dirty or now - last_send > 0.5:   # reenviar para que la consola no se quede esperando
-                streamer.submit(self.render(games, msg))
+                streamer.submit_img(self.render_options() if in_opts else self.render_list(games))
                 last_send = now
                 dirty = False
             time.sleep(1 / 60)
+        return None
 
 
 # ---------------------------------------------------------------------------
 # Partida
 # ---------------------------------------------------------------------------
-def play(path, args, streamer, state):
-    core = ensure_core(args.nucleo or os.path.join(base_dir(), NUCLEO_DEFECTO))
-    t0 = time.time()
-    while (pad_bits(state) >> B_A) & 1 and time.time() - t0 < 2:   # que la A del menú no llegue al juego
-        time.sleep(0.01)
-    juego = Juego(core, path, state)
+def play(path, resume, cfg, streamer, state, quit_ev, done_ev, bios, args):
+    nucleo = cfg["nucleo"]
+    if nucleo == "beetle" and not bios:
+        print("Beetle PSX necesita una BIOS de PS1 y no encontré ninguna: uso PCSX ReARMed.")
+        nucleo = "pcsx"
+    core = ensure_core(args.nucleo or NUCLEOS[nucleo][0]) if not args.nucleo else args.nucleo
+    sysdir = prepare_system_dir(bios)
+    juego = Juego(core, path, state, cfg, sysdir, streamer.add_audio)
+    if resume and os.path.exists(juego.state_path):
+        juego.run_frame()
+        print("Partida guardada cargada." if juego.load_state() else "No se pudo cargar la partida guardada.")
     print("Jugando. En el mando, L+R+START vuelve al menú. Ctrl+C aquí para salir.\n")
     period = 1.0 / juego.fps
     next_t = time.perf_counter()
     emu = 0
     t_stat = time.time()
+    t_autosave = time.time()
     try:
         while True:
             if hotkey_menu(state):
-                print("Volviendo al menú...")
-                return
+                juego.save_state()
+                print("Partida guardada. Volviendo al menú...")
+                return True
+            if quit_ev.is_set():
+                juego.save_state()
+                print("Partida guardada.")
+                return False
             now = time.perf_counter()
             if now < next_t:
                 time.sleep(max(0.0, next_t - now - 0.001))
@@ -730,8 +1168,11 @@ def play(path, args, streamer, state):
             emu += 1
             if juego.new_frame:
                 juego.new_frame = False
-                streamer.submit(juego.frame)
+                streamer.submit_raw(juego.raw)
             t = time.time()
+            if t - t_autosave >= 60:
+                juego.save_state()
+                t_autosave = t
             if t - t_stat >= 1.0:
                 dt = t - t_stat
                 sent, nbytes, dropped = streamer.take_stats()
@@ -742,44 +1183,58 @@ def play(path, args, streamer, state):
                       f"mando: {describe_buttons(state['buttons'])}")
                 emu = 0
                 t_stat = t
+    except KeyboardInterrupt:
+        juego.save_state()
+        print("Partida guardada.")
+        raise
     finally:
         juego.close()
+        done_ev.set()
 
 
 def test_animation(streamer, state):
     """Animación de prueba (sin juego): degradado y barra que se mueve."""
-    yy, xx = np.mgrid[0:H, 0:W]
-    base = np.dstack((xx * 255 // W, yy * 255 // H, np.full_like(xx, 128))).astype(np.uint8)
+    yy, xx = np.mgrid[0:240, 0:320]
+    base = np.dstack((xx * 255 // 320, yy * 255 // 240, np.full_like(xx, 128))).astype(np.uint8)
     f = 0
     t_stat = time.time()
     while True:
-        img = base.copy()
-        bx = (f * 5) % (W - 16)
-        img[:, bx:bx + 16] = 255
-        streamer.submit(img)
+        a = base.copy()
+        bx = (f * 5) % (320 - 16)
+        a[:, bx:bx + 16] = 255
+        streamer.submit_img(Image.fromarray(a, "RGB"))
         f += 1
         time.sleep(1 / 60)
         t = time.time()
         if t - t_stat >= 1.0:
             sent, nbytes, dropped = streamer.take_stats()
-            lat = (state["lat_sum"] / state["lat_n"] * 1000) if state["lat_n"] else 0
-            state["lat_sum"], state["lat_n"] = 0.0, 0
             print(f"enviadas {sent / (t - t_stat):5.1f}/s | consola {state['fps']:3d}/s | "
-                  f"USB {nbytes / (t - t_stat) / 1e6:4.1f} MB/s | retraso {lat:5.1f} ms | "
-                  f"mando: {describe_buttons(state['buttons'])}")
+                  f"USB {nbytes / (t - t_stat) / 1e6:4.1f} MB/s | mando: {describe_buttons(state['buttons'])}")
             t_stat = t
+
+
+def install_close_handler(quit_ev, done_ev):
+    """Al cerrar la ventana (o apagar/cerrar sesión) se guarda la partida antes de salir."""
+    if os.name != "nt":
+        return None
+    HANDLER = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+
+    def handler(evt):
+        if evt in (2, 5, 6):                 # CLOSE, LOGOFF, SHUTDOWN
+            quit_ev.set()
+            done_ev.wait(4.0)
+        return False
+    h = HANDLER(handler)
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(h, True)
+    return h
 
 
 # ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="Puente PSX64: juegos de PS1 en la consola")
     ap.add_argument("juego", nargs="?", help="juego de PS1 o carpeta de juegos (por defecto, la carpeta actual)")
-    ap.add_argument("--calidad", action="store_true",
-                    help="imagen de 16 bits (más fiel, el doble de datos; por defecto 8 bits a 60/s)")
-    ap.add_argument("--colchon", type=int, default=2,
-                    help="imágenes que el PC puede ir por delante (1 = menos retraso, 2 = más fluido)")
     ap.add_argument("--prueba", action="store_true", help="animación de prueba en vez de juegos")
-    ap.add_argument("--nucleo", help=f"núcleo libretro (por defecto {NUCLEO_DEFECTO}, se descarga solo)")
+    ap.add_argument("--nucleo", help="ruta a otro núcleo libretro (.dll)")
     ap.add_argument("--puerto", help="puerto serie del SummerCart64 (p. ej. COM5)")
     ap.add_argument("--listar", action="store_true", help="mostrar puertos serie")
     ap.add_argument("--diag", action="store_true", help="mostrar el detalle de la conexión con el SC64")
@@ -817,8 +1272,9 @@ def main():
     else:
         print(f"SummerCart64 en {dev}")
 
+    cfg = load_config()
     state = {"shown": -1, "buttons": 0, "sx": 0, "sy": 0, "fps": 0, "msgs": 0, "lat_sum": 0.0, "lat_n": 0}
-    streamer = Streamer(sc, state, 16 if args.calidad else 8, max(1, min(NSLOTS - 1, args.colchon)))
+    streamer = Streamer(sc, state, cfg)
 
     def on_data(dtype, payload):
         if dtype == 0x02 and len(payload) >= 16:
@@ -836,8 +1292,8 @@ def main():
             state["msgs"] += 1
 
     sc.on_data = on_data
-    print(f"Imagen: {'16 bits (calidad)' if args.calidad else '8 bits (fluida)'}, "
-          f"colchón {streamer.ahead}")
+    quit_ev, done_ev = threading.Event(), threading.Event()
+    keep_handler = install_close_handler(quit_ev, done_ev)   # noqa: F841 (debe seguir vivo)
 
     try:
         if args.prueba:
@@ -850,21 +1306,31 @@ def main():
             if os.path.isdir(args.juego):
                 folder = os.path.abspath(args.juego)
             else:
-                first = os.path.abspath(args.juego)
-                folder = os.path.dirname(first)
-        menu = Menu(folder)
-        while True:
-            path = first or menu.run(streamer, state)
+                first = (os.path.abspath(args.juego), True)
+                folder = os.path.dirname(first[0])
+        bios = find_bios([base_dir(), folder, os.getcwd()])
+        print(f"BIOS: {bios}" if bios else "BIOS: no encontrada (pon un .bin de BIOS de PS1 en la carpeta)")
+        menu = Menu(folder, cfg, bios)
+        while not quit_ev.is_set():
+            choice = first or menu.run(streamer, state, quit_ev)
             first = None
+            if not choice:
+                break
+            path, resume = choice
             print(f"\nArrancando {os.path.basename(path)}")
+            done_ev.clear()
             try:
-                play(path, args, streamer, state)
+                if not play(path, resume, cfg, streamer, state, quit_ev, done_ev, bios, args):
+                    break
+            except KeyboardInterrupt:
+                raise
             except Exception as e:
                 print(f"Error con el juego: {e}")
                 time.sleep(2)
     except KeyboardInterrupt:
         pass
     finally:
+        done_ev.set()
         streamer.close()
         sc.close()
 
@@ -875,4 +1341,7 @@ if __name__ == "__main__":
     finally:
         # al abrirlo con doble clic, que la ventana no se cierre sin leer el mensaje
         if getattr(sys, "frozen", False):
-            input("\nPulsa Enter para cerrar...")
+            try:
+                input("\nPulsa Enter para cerrar...")
+            except EOFError:
+                pass

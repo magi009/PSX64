@@ -1,25 +1,25 @@
 /*
- * puente - La consola como pantalla y mando de un emulador que corre en el PC.
+ * puente - La consola como pantalla, altavoz y mando de un emulador de PS1
+ * que corre en el PC.
  *
- * El PC escribe cada imagen (320x240, RGBA5551, big-endian) en la memoria del
- * SummerCart64 por USB (comando MEMORY_WRITE). La consola la copia por el bus
- * del cartucho a la pantalla y le devuelve al PC, también por USB, qué imagen
- * mostró y qué botones están pulsados.
+ * El PC escribe cada imagen y el sonido en la memoria del SummerCart64 por
+ * USB (comando MEMORY_WRITE). La consola copia la imagen por el bus del
+ * cartucho, el RDP la escala a la pantalla (640x240) con el filtro elegido,
+ * el sonido va al chip de audio, y el mando vuelve al PC por USB.
  *
  * Memoria del SummerCart (desplazamiento desde el inicio de la SDRAM):
- *   0x01000000  cabecera: 'PSXB', número de imagen, ancho, alto, formato
- *               formato 0: 320x240 RGBA5551 (153600 bytes)
+ *   0x01000000  cabecera (32 bytes, big-endian):
+ *                 'PSXB', número de imagen, ancho, alto, formato, filtro,
+ *                 bytes de sonido escritos (contador), reservado
+ *               formato 0: RGBA5551, ancho*alto*2 bytes
  *               formato 1: paleta de 256 colores RGBA5551 (512 bytes) +
- *                          320x240 índices de 8 bits; la convierte el RDP
- *   0x01001000  casilla 0 de imagen   (cada casilla: 256 KB)
- *   ...         casillas 1..5
- * La imagen número n está en la casilla n % 6. El PC sólo reescribe una
- * casilla cuando la consola ya confirmó haber mostrado esa imagen (o una
- * posterior), así nunca se lee una imagen a medio escribir.
+ *                          ancho*alto índices de 8 bits
+ *               filtro 0: nítido (punto), 1: suave (bilineal)
+ *   0x01001000  casillas de imagen (6 x 640 KB). La imagen n va en la n % 6.
+ *   0x01800000  anillo de sonido (64 KB): estéreo, 16 bits, 44100 Hz.
  *
  * Aviso al PC (USB, tipo RAWBINARY, 16 bytes big-endian):
- *   número de imagen mostrada, botones (joypad_buttons_t.raw), stick x/y,
- *   imágenes mostradas en el último segundo.
+ *   imagen mostrada, botones (joypad_buttons_t.raw), stick x/y, imágenes/s.
  *
  * Atajo: L+R+B muestra/oculta la información en pantalla.
  */
@@ -29,16 +29,17 @@
 #include <string.h>
 #include <malloc.h>
 
-#define W 320
-#define H 240
-#define FRAME_BYTES (W * H * 2)
+#define SCR_W 640
+#define SCR_H 240
+#define MAX_TEX_BYTES (512 + 640 * 480)          /* mayor formato admitido */
 
-#define SC64_SDRAM   0x10000000u          /* dirección PI del inicio de la SDRAM */
+#define SC64_SDRAM   0x10000000u
 #define HDR_ADDR     (SC64_SDRAM + 0x01000000u)
-#define SLOT_ADDR(i) (SC64_SDRAM + 0x01001000u + (uint32_t)(i) * 0x40000u)
+#define SLOT_ADDR(i) (SC64_SDRAM + 0x01001000u + (uint32_t)(i) * 0xA0000u)
 #define NSLOTS 6
-#define MAGIC  0x50535842u                 /* 'PSXB' */
-#define CI8_BYTES (512 + W * H)
+#define AUD_ADDR     (SC64_SDRAM + 0x01800000u)
+#define AUD_RING     0x10000u
+#define MAGIC  0x50535842u                       /* 'PSXB' */
 
 #define PI_DOM1_LAT ((volatile uint32_t *)0xA4600014)
 #define PI_DOM1_PWD ((volatile uint32_t *)0xA4600018)
@@ -48,7 +49,10 @@
 static volatile uint32_t vi_count;
 static void on_vi(void) { vi_count++; }
 
-static uint32_t usb_us;   /* lo que tardó el último aviso al PC */
+/* ------------------------------------------------------------------ */
+/* Aviso al PC                                                         */
+/* ------------------------------------------------------------------ */
+static uint32_t usb_us;
 
 static void send_status(uint32_t shown, uint32_t fps)
 {
@@ -64,7 +68,6 @@ static void send_status(uint32_t shown, uint32_t fps)
     usb_us = (uint32_t)(get_ticks_us() - t0);
 }
 
-/* ¿Cambió el mando desde el último aviso? */
 static bool pad_changed(void)
 {
     static uint16_t last_raw;
@@ -76,41 +79,125 @@ static bool pad_changed(void)
     return ch;
 }
 
-/* Imagen de 8 bits: el RDP la pinta en el framebuffer usando la paleta */
-static uint8_t *ci_buf;
-static void draw_ci8(surface_t *fb)
+/* ------------------------------------------------------------------ */
+/* Imagen: el RDP la escala a la pantalla                              */
+/* ------------------------------------------------------------------ */
+static uint8_t *tex_buf;
+
+static bool draw_frame(surface_t *fb, uint32_t slot, uint32_t w, uint32_t h, uint32_t fmt,
+                       uint32_t filter, uint32_t *dma_us)
 {
+    if (w == 0 || h == 0 || w > 640 || h > 480) return false;
+    uint32_t bytes = fmt == 1 ? 512 + w * h : w * h * 2;
+    if (bytes > MAX_TEX_BYTES) return false;
+    uint64_t t0 = get_ticks_us();
+    dma_read(tex_buf, SLOT_ADDR(slot), (bytes + 1) & ~1u);
+    *dma_us = (uint32_t)(get_ticks_us() - t0);
+
     rdpq_attach(fb, NULL);
-    rdpq_set_mode_copy(false);
-    rdpq_mode_tlut(TLUT_RGBA16);
-    rdpq_tex_upload_tlut((uint16_t *)ci_buf, 0, 256);
-    surface_t img = surface_make(ci_buf + 512, FMT_CI8, W, H, W);
-    rdpq_tex_blit(&img, 0, 0, NULL);
+    rdpq_set_mode_standard();
+    rdpq_mode_filter(filter ? FILTER_BILINEAR : FILTER_POINT);
+    surface_t img;
+    if (fmt == 1) {
+        rdpq_mode_tlut(TLUT_RGBA16);
+        rdpq_tex_upload_tlut((uint16_t *)tex_buf, 0, 256);
+        img = surface_make(tex_buf + 512, FMT_CI8, w, h, w);
+    } else {
+        img = surface_make(tex_buf, FMT_RGBA16, w, h, w * 2);
+    }
+    rdpq_tex_blit(&img, 0, 0, &(rdpq_blitparms_t){
+        .scale_x = (float)SCR_W / (float)w,
+        .scale_y = (float)SCR_H / (float)h,
+        .filtering = filter != 0,
+    });
     rdpq_detach_wait();
+    return true;
 }
 
-static void waiting_screen(const char *line2, uint32_t polls)
+/* ------------------------------------------------------------------ */
+/* Sonido: anillo en el cartucho -> cola local -> chip de audio        */
+/* ------------------------------------------------------------------ */
+#define FIFO_BYTES 65536u                         /* ~370 ms */
+#define FIFO_MAX   (44100u * 4u * 150u / 1000u)   /* más de 150 ms: recortar */
+#define FIFO_KEEP  (44100u * 4u * 70u / 1000u)    /* ...hasta 70 ms */
+static uint8_t *fifo;
+static uint32_t fifo_rd, fifo_wr;                 /* contadores en bytes */
+static uint32_t aud_rp;                           /* leído del anillo */
+static bool aud_synced;
+static uint8_t *aud_tmp;
+
+static void audio_pull(uint32_t wp)
+{
+    if (!aud_synced) { aud_rp = wp; aud_synced = true; return; }
+    uint32_t avail = wp - aud_rp;
+    if (avail > AUD_RING - 4096) {                /* el PC nos adelantó: saltar */
+        aud_rp = wp - 8192;
+        avail = 8192;
+    }
+    while (avail >= 4) {
+        uint32_t off = aud_rp % AUD_RING;
+        uint32_t chunk = avail;
+        if (chunk > AUD_RING - off) chunk = AUD_RING - off;
+        if (chunk > 4096) chunk = 4096;
+        chunk &= ~3u;
+        dma_read(aud_tmp, AUD_ADDR + off, chunk);
+        for (uint32_t i = 0; i < chunk; i++)
+            fifo[(fifo_wr + i) % FIFO_BYTES] = aud_tmp[i];
+        fifo_wr += chunk;
+        aud_rp += chunk;
+        avail -= chunk;
+    }
+    if (fifo_wr - fifo_rd > FIFO_MAX) fifo_rd = fifo_wr - FIFO_KEEP;   /* sin retraso acumulado */
+}
+
+static void audio_feed(void)
+{
+    while (audio_can_write()) {
+        short *buf = audio_write_begin();
+        uint32_t need = (uint32_t)audio_get_buffer_length() * 4u;
+        uint32_t have = fifo_wr - fifo_rd;
+        uint8_t *dst = (uint8_t *)buf;
+        if (have >= need) {
+            for (uint32_t i = 0; i < need; i++) dst[i] = fifo[(fifo_rd + i) % FIFO_BYTES];
+            fifo_rd += need;
+        } else {
+            memset(dst, 0, need);                 /* sin datos: silencio */
+        }
+        audio_write_end();
+    }
+}
+
+/* ------------------------------------------------------------------ */
+static void waiting_screen(bool usb_ok, bool was_streaming, uint32_t polls)
 {
     surface_t *fb = display_try_get();
     if (!fb) return;
     graphics_fill_screen(fb, graphics_make_color(0, 0, 40, 255));
     graphics_set_color(0xFFFFFFFF, 0);
-    graphics_draw_text(fb, 24, 40, "PSX64 - Puente con el PC");
-    graphics_draw_text(fb, 24, 70, "Esperando imagenes del PC...");
-    graphics_draw_text(fb, 24, 90, line2);
+    graphics_draw_text(fb, 40, 30, "PSX64 - Puente con el PC");
+    if (was_streaming) {
+        graphics_draw_text(fb, 40, 70, "PC desconectada.");
+        graphics_draw_text(fb, 40, 85, "Tu partida se guardo: abre puente_pc para seguir.");
+    } else {
+        graphics_draw_text(fb, 40, 70, "Esperando al PC...");
+        graphics_draw_text(fb, 40, 85, "En el PC abre puente_pc (con tus juegos en su carpeta).");
+    }
+    graphics_draw_text(fb, 40, 115, usb_ok ? "USB del SummerCart64: OK" : "USB no disponible");
     char l[64];
     snprintf(l, sizeof(l), "Consultas: %lu", (unsigned long)polls);
-    graphics_draw_text(fb, 24, 120, l);
-    graphics_draw_text(fb, 24, 180, "En el PC ejecuta: puente_pc");
+    graphics_draw_text(fb, 40, 130, l);
     display_show(fb);
 }
 
 int main(void)
 {
-    display_init(RESOLUTION_320x240, DEPTH_16_BPP, 3, GAMMA_NONE, FILTERS_RESAMPLE);
+    display_init(RESOLUTION_640x240, DEPTH_16_BPP, 3, GAMMA_NONE, FILTERS_DISABLED);
     joypad_init();
     rdpq_init();
-    ci_buf = memalign(64, CI8_BYTES);
+    audio_init(44100, AUDIO_INIT_LATENCY_MS(60));
+    tex_buf = memalign(64, MAX_TEX_BYTES);
+    fifo = malloc(FIFO_BYTES);
+    aud_tmp = memalign(16, 4096);
     register_VI_handler(on_vi);
     bool usb_ok = usb_initialize() && usb_getcart() == CART_SC64;
 
@@ -121,7 +208,7 @@ int main(void)
     uint32_t fps = 0, fps_count = 0, fps_vi = vi_count, polls = 0;
     uint32_t last_status_vi = 0, last_frame_vi = 0;
     uint32_t dma_us = 0;
-    bool overlay = true, streaming = false;
+    bool overlay = true, streaming = false, ever_streamed = false;
 
     for (;;) {
         joypad_poll();
@@ -129,48 +216,51 @@ int main(void)
         joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
         if (held.l && held.r && pressed.b) overlay = !overlay;
 
-        uint32_t magic = io_read(HDR_ADDR);
-        uint32_t seq = io_read(HDR_ADDR + 4);
-        uint32_t fmt = io_read(HDR_ADDR + 16);
+        uint32_t hdr[8];
+        for (int i = 0; i < 8; i++) hdr[i] = io_read(HDR_ADDR + i * 4);
         polls++;
 
-        if (magic == MAGIC && seq != last_seq) {
+        if (hdr[0] == MAGIC) {
+            audio_pull(hdr[6]);
+            audio_feed();
+        }
+
+        if (hdr[0] == MAGIC && hdr[1] != last_seq) {
+            uint32_t seq = hdr[1];
             surface_t *fb = display_get();
-            uint64_t t0 = get_ticks_us();
-            if (fmt == 1 && ci_buf) {
-                dma_read(ci_buf, SLOT_ADDR(seq % NSLOTS), CI8_BYTES);
-                dma_us = (uint32_t)(get_ticks_us() - t0);
-                draw_ci8(fb);
-            } else {
-                dma_read(fb->buffer, SLOT_ADDR(seq % NSLOTS), FRAME_BYTES);
-                dma_us = (uint32_t)(get_ticks_us() - t0);
-            }
+            bool ok = draw_frame(fb, seq % NSLOTS, hdr[2], hdr[3], hdr[4], hdr[5], &dma_us);
+            if (!ok) graphics_fill_screen(fb, 0);
             last_seq = seq;
             shown = seq;
-            streaming = true;
+            streaming = ever_streamed = true;
             last_frame_vi = vi_count;
             if (overlay) {
-                char l[80];
+                char l[96];
                 graphics_set_color(0xFFFFFFFF, 0);
-                graphics_draw_box(fb, 0, 0, W, 10, graphics_make_color(0, 0, 0, 255));
-                snprintf(l, sizeof(l), "PUENTE %lu img/s %s bus %lu usb %lu%s",
-                         (unsigned long)fps, fmt == 1 ? "8b" : "16b", (unsigned long)dma_us,
-                         (unsigned long)usb_us, usb_ok ? "" : " SIN USB");
+                graphics_draw_box(fb, 0, 0, SCR_W, 10, graphics_make_color(0, 0, 0, 255));
+                snprintf(l, sizeof(l), "PUENTE %lu img/s  %lux%lu %s %s  bus %lu us  usb %lu us  audio %lu ms%s",
+                         (unsigned long)fps, (unsigned long)hdr[2], (unsigned long)hdr[3],
+                         hdr[4] == 1 ? "8b" : "16b", hdr[5] ? "suave" : "nitido",
+                         (unsigned long)dma_us, (unsigned long)usb_us,
+                         (unsigned long)((fifo_wr - fifo_rd) / 176u),
+                         usb_ok ? "" : " SIN USB");
                 graphics_draw_text(fb, 2, 1, l);
             }
             display_show(fb);
             fps_count++;
-            /* aviso al PC en cada imagen: el PC sólo escribe una casilla nueva
-             * cuando sabe que la consola ya mostró la anterior */
+            /* aviso al PC en cada imagen: sólo escribe una casilla nueva cuando
+             * sabe que la consola ya mostró la anterior */
             (void)pad_changed();
             if (usb_ok) { send_status(shown, fps); last_status_vi = vi_count; }
         } else {
             if (streaming && vi_count - last_frame_vi > 120) streaming = false;   /* 2 s sin imágenes */
-            if (!streaming && (polls & 0x3FF) == 0)
-                waiting_screen(usb_ok ? "USB del SummerCart64: OK" : "USB no disponible (?)", polls);
-            /* mando y latido aunque no lleguen imágenes */
-            if (usb_ok && (pad_changed() || vi_count - last_status_vi >= 3)) { send_status(shown, fps); last_status_vi = vi_count; }
+            if (!streaming && (polls & 0x3FF) == 0) waiting_screen(usb_ok, ever_streamed, polls);
+            if (usb_ok && (pad_changed() || vi_count - last_status_vi >= 3)) {
+                send_status(shown, fps);
+                last_status_vi = vi_count;
+            }
         }
+        audio_feed();
 
         if (vi_count - fps_vi >= 60) {
             fps = fps_count;

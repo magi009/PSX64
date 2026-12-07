@@ -146,18 +146,25 @@ Fase actual: **prueba de velocidad** con una animación de prueba.
 4. El PC muestra cada segundo las imágenes enviadas, las mostradas por la
    consola, los MB/s y los botones pulsados en el mando.
 
-Juegos: pon los juegos (`.cue`+`.bin`, `.chd`, `.pbp`...) en una carpeta, abre
-`puente_pc.exe` desde ella y elige en el menú que aparece en la consola
-(A: jugar, cruceta/stick: moverse, L/R: página). En el juego, **L+R+START**
-vuelve al menú. También: `puente_pc.exe "C:\ruta\juego.cue"` o arrastrar el
-juego encima del .exe.
+Juegos: pon los juegos (`.cue`+`.bin`, `.chd`, `.pbp`...) en una carpeta junto
+con `puente_pc.exe` y una BIOS de PS1 (cualquier `.bin` de 512 KB, se llame como
+se llame), abre `puente_pc.exe` y elige en el menú de la consola:
 
-Usa el núcleo libretro PCSX ReARMed (se descarga solo la primera vez). Si pones
-`SCPH1001.BIN` junto al .exe, lo usa como BIOS.
+- **A**: jugar (continúa la partida guardada)  **B**: desde el inicio
+- **START**: opciones de imagen  **L/R**: página
+- En el juego, **L+R+START**: guardar y volver al menú
 
-Imagen: por defecto 8 bits con paleta por imagen (77 KB, la pinta el RDP de la
-consola, 60 imágenes/s); `--calidad` manda 16 bits (153 KB, más fiel, menos
-fluido). `--colchon 1` reduce el retraso, `--colchon 2` (defecto) es más fluido.
+Opciones (se guardan en `puente_config.json`): emulador (Beetle PSX o PCSX
+ReARMed), resolución 3D interna 1x-8x (supermuestreo: antialiasing), PGXP (3D
+sin temblores), tramado, imagen enviada (320x240 16 bits / 640x240 8 bits /
+automática), escalado en el PC (Lanczos, promedio, bilineal), suavizado de bordes
+(FXAA), nitidez, filtro de la consola (suave/nítido) y fluidez/retraso.
 
-Otras opciones: `--prueba`, `--puerto COM5`, `--listar`, `--diag`, `--nucleo otro.dll`.
+El sonido va por el mismo USB. Las partidas se guardan solas en `guardados/`
+(al volver al menú, cada minuto y al cerrar la ventana): si apagas el PC, al
+volver a abrir el puente continúas donde estabas. El juego corre en el PC, así
+que sin el PC encendido no puede seguir corriendo.
+
+Opciones de línea de comandos: `--prueba`, `--puerto COM5`, `--listar`, `--diag`,
+`--nucleo otro.dll`.
 En la consola, L+R+B oculta o muestra la línea de información.

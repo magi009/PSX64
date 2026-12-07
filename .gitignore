@@ -7,3 +7,8 @@ cpu_tests
 *.BIN
 *.exe
 bridge_test/filesystem/
+tools/guardados/
+tools/sistema/
+tools/puente_config.json
+tools/opciones_nucleo.txt
+tools/__pycache__/
