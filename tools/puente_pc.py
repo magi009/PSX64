@@ -1380,7 +1380,11 @@ class PadReader:
 EXTS = (".cue", ".chd", ".pbp", ".iso", ".m3u", ".img", ".ccd", ".mds", ".bin")
 
 
-def list_games(folder):
+SKIP_DIRS = {"guardados", "sistema", "nucleos", "_internal", "mesa", "__pycache__", "dist", "build"}
+
+
+def _games_in(folder):
+    """Juegos de UNA carpeta (sin subcarpetas)."""
     try:
         names = sorted(os.listdir(folder), key=str.lower)
     except OSError:
@@ -1397,17 +1401,47 @@ def list_games(folder):
                             q = line.split('"')
                             ref = q[1] if len(q) >= 3 else line.split()[1]
                             referenced.add(os.path.basename(ref).lower())
-            except OSError:
+            except (OSError, IndexError):
                 pass
     out = []
     for n in files:
         low = n.lower()
         if not low.endswith(EXTS) or low in referenced:
             continue
-        if low.endswith(".bin") and os.path.getsize(os.path.join(folder, n)) < 2 * 1024 * 1024:
-            continue      # BIOS y otros .bin pequeños no son juegos
+        try:
+            if low.endswith(".bin") and os.path.getsize(os.path.join(folder, n)) < 2 * 1024 * 1024:
+                continue      # BIOS y otros .bin pequeños no son juegos
+        except OSError:
+            continue
         out.append(n)
     return out
+
+
+def list_games(folder, depth=2):
+    """Juegos de la carpeta y de sus subcarpetas (hasta 2 niveles), como rutas
+    relativas: así vale tanto 'juego.cue' como 'Crash Bandicoot/juego.cue'."""
+    out = list(_games_in(folder))
+    if depth > 0:
+        try:
+            subs = sorted((d for d in os.listdir(folder)
+                           if os.path.isdir(os.path.join(folder, d))
+                           and d.lower() not in SKIP_DIRS and not d.startswith(".")), key=str.lower)
+        except OSError:
+            subs = []
+        for d in subs:
+            out += [os.path.join(d, g) for g in list_games(os.path.join(folder, d), depth - 1)]
+    return out
+
+
+def find_games_folder(explicit=None):
+    """La carpeta de juegos: la indicada; si no, donde está el puente (puente_pc.exe);
+    si ahí no hay juegos, la carpeta desde la que se abrió."""
+    if explicit:
+        return os.path.abspath(explicit)
+    for cand in (base_dir(), os.getcwd()):
+        if list_games(cand):
+            return os.path.abspath(cand)
+    return os.path.abspath(base_dir())
 
 
 def _font(size):
@@ -1444,12 +1478,12 @@ class Menu:
         if not games:
             d.text((14, 50), "No hay juegos en esta carpeta:", font=self.font, fill=(255, 220, 120))
             d.text((14, 70), self.folder[-80:], font=self.small, fill=(200, 200, 200))
-            d.text((14, 95), "Pon ahí los .cue/.bin, .chd o .pbp y vuelve a abrir puente_pc.",
+            d.text((14, 95), "Pon los .cue/.bin, .chd o .pbp junto a puente_pc.exe (o en subcarpetas).",
                    font=self.font, fill=(200, 200, 200))
         y0 = 40
         for i in range(self.top, min(len(games), self.top + self.VISIBLE)):
             y = y0 + (i - self.top) * 15
-            name = os.path.splitext(games[i])[0]
+            name = os.path.splitext(os.path.basename(games[i]))[0]
             saved = os.path.exists(state_path_for(games[i]))
             label = ("> " if saved else "  ") + (name if len(name) <= 70 else name[:69] + "...")
             if i == self.sel:
@@ -1835,15 +1869,17 @@ def main():
             print("Animación de prueba. Ctrl+C para terminar.\n")
             test_animation(streamer, state)
             return
-        folder = os.getcwd()
         first = None
-        if args.juego:
-            if os.path.isdir(args.juego):
-                folder = os.path.abspath(args.juego)
-            else:
-                first = (os.path.abspath(args.juego), True)
-                folder = os.path.dirname(first[0])
-        bios = find_bios([base_dir(), folder, os.getcwd()])
+        if args.juego and not os.path.isdir(args.juego):
+            first = (os.path.abspath(args.juego), True)
+            folder = os.path.dirname(first[0])
+        else:
+            folder = find_games_folder(args.juego)
+        print(f"Carpeta de juegos: {folder}  ({len(list_games(folder))} juegos)")
+        dirs = [base_dir(), folder, os.getcwd(), os.path.join(base_dir(), "bios"), os.path.join(folder, "bios"),
+                os.path.join(folder, "BIOS")]
+        dirs += [os.path.join(folder, os.path.dirname(g)) for g in list_games(folder)]
+        bios = find_bios(list(dict.fromkeys(dirs))[:60])
         print(f"BIOS: {bios}" if bios else "BIOS: no encontrada (pon un .bin de BIOS de PS1 en la carpeta)")
         menu = Menu(folder, cfg, bios)
         while not quit_ev.is_set():
