@@ -87,32 +87,7 @@ jobs:
           done
           ls -la
       - name: BIOS y disco de mentira
-        run: |
-          mkdir -p prueba && cd prueba
-          python3 - <<'PY'
-          import struct
-          # BIOS mínima: enciende la pantalla, pinta un rectángulo rojo y se queda en bucle
-          def lui(rt, imm): return 0x3C000000 | rt << 16 | imm
-          def ori(rt, rs, imm): return 0x34000000 | rs << 21 | rt << 16 | imm
-          def sw(rt, off, base): return 0xAC000000 | base << 21 | rt << 16 | off
-          code = [lui(8, 0x1F80)]
-          def put(val, reg_off):
-              code.extend([lui(9, val >> 16), ori(9, 9, val & 0xFFFF), sw(9, reg_off, 8)])
-          for v in (0x00000000, 0x03000000, 0x08000001, 0x06C60260, 0x07042018, 0x05000000):
-              put(v, 0x1814)                                   # GP1
-          for v in (0xE3000000, 0xE403C140, 0x020000FF, 0x00000000, 0x00F00140,
-                    0x0200FF00, 0x00000000, 0x00780140):       # GP0: rojo, mitad de arriba verde
-              put(v, 0x1810)
-          code += [0x0BF00000 + len(code), 0]                    # j aquí ; nop
-          bios = bytearray(524288)
-          for i, w in enumerate(code):
-              bios[i * 4:i * 4 + 4] = struct.pack("<I", w)
-          bios[0x108:0x108+27] = b"Sony Computer Entertainment"
-          for n in ("scph5501.bin", "scph1001.bin", "SCPH1001.BIN", "scph5500.bin", "scph5502.bin"):
-              open(n, "wb").write(bios)
-          open("disco.bin", "wb").write(bytes(2352 * 600))
-          open("disco.cue", "w").write('FILE "disco.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n')
-          PY
+        run: mkdir -p prueba && cd prueba && python3 ../tools/ci_bios_prueba.py
       - name: SwanStation (OpenGL)
         env:
           PUENTE_DEBUG: "1"
@@ -135,6 +110,23 @@ jobs:
           copy dist\puente_pc.exe paquete\
           copy tools\puente_pc.py paquete\
           copy tools\sc64_drivers.bat paquete\
+      - name: Probar SwanStation en Windows (OpenGL por software de Mesa)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUENTE_DEBUG: "1"
+        shell: bash
+        run: |
+          mkdir prueba && cd prueba
+          python ../tools/ci_bios_prueba.py
+          cp ../dist/puente_pc.exe .
+          curl -sSLo sw.zip https://buildbot.libretro.com/nightly/windows/x86_64/latest/swanstation_libretro.dll.zip
+          unzip -o -q sw.zip
+          gh release download -R pal1000/mesa-dist-win -p "*release-msvc.7z" -O mesa.7z
+          7z x -y -omesa mesa.7z > /dev/null
+          cp mesa/x64/*.dll .
+          ls
+          timeout 300 ./puente_pc.exe --probar ./swanstation_libretro.dll disco.cue 2>&1 | grep -v "env  47\|env  17\|env  15\|env  31\|env  55\|Program binary" | head -150
       - name: Comprobar la sintaxis de PowerShell de sc64_drivers.bat
         shell: powershell
         run: |

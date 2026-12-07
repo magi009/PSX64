@@ -1645,6 +1645,47 @@ def install_close_handler(quit_ev, done_ev):
 
 
 # ---------------------------------------------------------------------------
+def probar_nucleo(core, game, sysdir=None, frames=300):
+    """Arranca un núcleo sin consola e informa (para diagnosticar)."""
+    P = sys.modules[__name__]
+    sysdir = sysdir or os.path.dirname(os.path.abspath(game))
+    cfg = dict(P.CONFIG_DEFECTO)
+    cfg.update(load_config())
+    audio = bytearray()
+    j = P.Juego(core, game, {"buttons": 0, "sx": 0, "sy": 0}, cfg, sysdir, audio.extend)
+    t = time.perf_counter()
+    got = 0
+    calls = {"n": 0}
+    orig = j._video
+
+    def video(data, w, h, pitch):
+        calls["n"] += 1
+        if calls["n"] in (1, 60, 300):
+            print(f"  video: data={'GL' if data == P.HW_FRAME_VALID else ('nada' if not data else 'memoria')} {w}x{h}")
+        return orig(data, w, h, pitch)
+    j._video = video
+    j.cb_video = P.VIDEO_CB(video)
+    j.lib.retro_set_video_refresh(j.cb_video)
+    for _ in range(frames):
+        j.new_frame = False
+        j.run_frame()
+        got += j.new_frame
+    dt = time.perf_counter() - t
+    print(f"{frames} cuadros en {dt:.2f} s = {frames / dt:.1f}/s, imágenes nuevas {got}, "
+          f"sonido {len(audio) / 4 / dt:.0f} muestras/s")
+    if j.raw:
+        img, bits = P.process(j.raw, cfg)
+        P.encode(img, bits)
+        img.save("prueba_salida.png")
+        print("pixel arriba", img.getpixel((10, 10)), "abajo", img.getpixel((10, 230)))
+        print("imagen", j.raw[1:3], j.raw[4], "->", img.size, bits, "bits")
+    else:
+        print("ninguna imagen")
+    j.close()
+    print("OK")
+
+
+
 def main():
     ap = argparse.ArgumentParser(description="Puente PSX64: juegos de PS1 en la consola")
     ap.add_argument("juego", nargs="?", help="juego de PS1 o carpeta de juegos (por defecto, la carpeta actual)")
@@ -1653,7 +1694,21 @@ def main():
     ap.add_argument("--puerto", help="puerto serie del SummerCart64 (p. ej. COM5)")
     ap.add_argument("--listar", action="store_true", help="mostrar puertos serie")
     ap.add_argument("--diag", action="store_true", help="mostrar el detalle de la conexión con el SC64")
+    ap.add_argument("--probar", nargs=2, metavar=("NUCLEO", "JUEGO"),
+                    help="arrancar un núcleo sin consola y decir qué pasa (diagnóstico)")
     args = ap.parse_args()
+    if args.probar:
+        core = args.probar[0]
+        if core in NUCLEOS:
+            core = ensure_core(NUCLEOS[core][0])
+        bios = find_bios([os.path.dirname(os.path.abspath(args.probar[1])), base_dir(), os.getcwd()])
+        try:
+            probar_nucleo(core, args.probar[1], prepare_system_dir(bios) if bios else None)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            sys.exit(1)
+        return
 
     if args.listar:
         for p in serial.tools.list_ports.comports():
