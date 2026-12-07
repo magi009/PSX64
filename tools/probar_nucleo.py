@@ -22,6 +22,17 @@ def main():
     j = P.Juego(core, game, {"buttons": 0, "sx": 0, "sy": 0}, cfg, sysdir, audio.extend)
     t = time.perf_counter()
     got = 0
+    calls = {"n": 0}
+    orig = j._video
+
+    def video(data, w, h, pitch):
+        calls["n"] += 1
+        if calls["n"] in (1, 60, 300):
+            print(f"  video: data={'GL' if data == P.HW_FRAME_VALID else ('nada' if not data else 'memoria')} {w}x{h}")
+        return orig(data, w, h, pitch)
+    j._video = video
+    j.cb_video = P.VIDEO_CB(video)
+    j.lib.retro_set_video_refresh(j.cb_video)
     for _ in range(frames):
         j.new_frame = False
         j.run_frame()
@@ -33,6 +44,7 @@ def main():
         img, bits = P.process(j.raw, cfg)
         P.encode(img, bits)
         img.save("prueba_salida.png")
+        print("pixel arriba", img.getpixel((10, 10)), "abajo", img.getpixel((10, 230)))
         print("imagen", j.raw[1:3], j.raw[4], "->", img.size, bits, "bits")
     else:
         print("ninguna imagen")
