@@ -153,7 +153,7 @@ se llame), abre `puente_pc.exe` y elige en el menú de la consola:
 - **A**: jugar (continúa la partida guardada)  **B**: desde el inicio
 - **START**: opciones de imagen  **L/R**: página
 - En el juego, **L+R+START**: guardar y volver al menú
-- **Puente automático (como un driver):** abre una vez `puente_automatico_instalar.bat` (o la opción 8 de `sc64_drivers.bat`). Desde entonces `puente_pc` arranca escondido con Windows y, en cuanto abres *PSX64 Puente PC* en la consola, se conecta solo y muestra tus juegos. Si apagas la consola o cambias de juego, guarda la partida y espera a que vuelvas. Para quitarlo: `puente_automatico_quitar.bat`. Lo que hace queda en `puente_registro.txt`.
+- **Puente automático (como un driver):** abre `puente_pc.exe` con doble clic **una sola vez**. Se instala para arrancar escondido con Windows (`puente_segundo_plano.exe`) y desde entonces basta con abrir *PSX64 Puente PC* en la consola: se conecta solo a la carpeta de `puente_pc.exe` y muestra tus juegos. Si apagas la consola o cambias de juego, guarda la partida y espera. `puente_pc.exe --ventana` lo muestra con estadísticas; `puente_automatico_quitar.bat` lo quita. Registro en `puente_registro.txt`.
 - Los juegos se buscan solos en la carpeta de `puente_pc.exe` y en sus subcarpetas (hasta 2 niveles), da igual desde dónde lo abras.
 - **L+R+C-izquierda**: guardado rápido · **L+R+C-derecha**: cargar el guardado rápido (aparte del guardado automático)
 

@@ -1815,6 +1815,8 @@ def main():
                     help="arrancar el puente solo (escondido) al entrar a Windows")
     ap.add_argument("--quitar-servicio", action="store_true", help="quitar el arranque automático")
     ap.add_argument("--parar", action="store_true", help="parar el puente que está en segundo plano")
+    ap.add_argument("--ventana", action="store_true",
+                    help="usar el puente en esta ventana (con estadísticas) en vez de en segundo plano")
     args = ap.parse_args()
     if args.probar:
         core = args.probar[0]
@@ -1844,8 +1846,31 @@ def main():
         print("Parando el puente en segundo plano..." if stop_service() else "No estaba funcionando.")
         return
 
-    if args.servicio:
+    if args.servicio or sys.stdout is None:          # puente_segundo_plano.exe (sin ventana)
         start_service_mode()
+    elif (os.name == "nt" and getattr(sys, "frozen", False) and not args.ventana and not args.juego
+          and not args.prueba and not args.nucleo and not args.puerto):
+        # Doble clic en puente_pc.exe: dejarlo funcionando solo para siempre.
+        auto_setup()
+        return
+    restart_bg = False
+    if args.ventana and is_running():                # dejar sitio a la ventana; luego se vuelve a poner
+        print("Pausando el puente en segundo plano mientras usas esta ventana...")
+        stop_service()
+        for _ in range(50):
+            if not is_running():
+                break
+            time.sleep(0.1)
+        restart_bg = True
+    try:
+        _main_loop(args)
+    finally:
+        if restart_bg:
+            launch_background()
+            print("Puente en segundo plano otra vez en marcha.")
+
+
+def _main_loop(args):
     if not single_instance():
         print("El puente ya está funcionando (en segundo plano o en otra ventana).")
         print("Para pararlo: puente_pc --parar")
@@ -1882,6 +1907,54 @@ def main():
 # ---------------------------------------------------------------------------
 LINK_TIMEOUT = 2.5          # segundos sin noticias de la consola = ya no está en el puente
 _keep_handles = []
+
+
+def is_running():
+    if os.name != "nt":
+        return False
+    k = ctypes.windll.kernel32
+    k.OpenMutexW.restype = ctypes.c_void_p
+    h = k.OpenMutexW(0x00100000, False, "Local\\PSX64Puente")     # SYNCHRONIZE
+    if h:
+        k.CloseHandle(ctypes.c_void_p(h))
+        return True
+    return False
+
+
+def autostart_installed():
+    if os.name != "nt":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            winreg.QueryValueEx(key, RUN_NAME)
+        return True
+    except OSError:
+        return False
+
+
+def launch_background():
+    import subprocess
+    subprocess.Popen(service_command(), creationflags=0x00000008 | 0x00000200,   # sin ventana
+                     close_fds=True, cwd=base_dir())
+
+
+def auto_setup():
+    """Lo que pasa al abrir puente_pc.exe con doble clic."""
+    print("PSX64 - Puente con el PC\n")
+    folder = find_games_folder()
+    n = len(list_games(folder))
+    if not autostart_installed():
+        install_service(quiet=True)
+        print("Instalado: desde ahora el puente se abre solo, escondido, al encender Windows.")
+    if not is_running():
+        launch_background()
+        time.sleep(1.5)
+    print("El puente ya está funcionando en segundo plano.\n")
+    print(f"  Juegos: {folder}  ({n} juegos)")
+    print("  En la consola abre 'PSX64 Puente PC': se conecta sola, no hace falta abrir nada más.\n")
+    print("Ya puedes cerrar esta ventana.")
+    print("(Para verlo con estadísticas: puente_pc.exe --ventana · Para quitarlo: puente_automatico_quitar.bat)")
 
 
 def single_instance():
@@ -1935,11 +2008,14 @@ RUN_NAME = "PSX64 Puente"
 
 def service_command():
     if getattr(sys, "frozen", False):
+        bg = os.path.join(os.path.dirname(sys.executable), "puente_segundo_plano.exe")
+        if os.path.exists(bg):                       # versión sin ventana: nada aparece al arrancar
+            return [bg, "--servicio"]
         return [sys.executable, "--servicio"]
     return [sys.executable, os.path.abspath(__file__), "--servicio"]
 
 
-def install_service():
+def install_service(quiet=False):
     if os.name != "nt":
         print("Esto sólo funciona en Windows.")
         return
@@ -1948,12 +2024,13 @@ def install_service():
     cmd = subprocess.list2cmdline(service_command())
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
         winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, cmd)
+    if quiet:
+        return
     print("Listo: el puente arrancará solo, escondido, cada vez que entres a Windows.")
     print(f"Juegos: {find_games_folder()}")
     stop_service()
     time.sleep(1.0)
-    subprocess.Popen(service_command(), creationflags=0x00000008 | 0x00000200,   # sin ventana
-                     close_fds=True, cwd=base_dir())
+    launch_background()
     print("Y ya está funcionando: enciende la consola con 'PSX64 Puente PC'.")
 
 

@@ -242,8 +242,8 @@ static void waiting_screen(bool usb_ok, bool was_streaming, uint32_t polls)
         graphics_draw_text(fb, 40, 85, "Tu partida se guardo. Se reconecta sola al volver la PC.");
     } else {
         graphics_draw_text(fb, 40, 70, "Esperando al PC...");
-        graphics_draw_text(fb, 40, 85, "Con el puente automatico instalado se conecta solo;");
-        graphics_draw_text(fb, 40, 100, "si no, abre puente_pc.exe en la PC.");
+        graphics_draw_text(fb, 40, 85, "Abre UNA vez puente_pc.exe en la PC (doble clic):");
+        graphics_draw_text(fb, 40, 100, "desde entonces se conecta solo, sin abrir nada.");
     }
     graphics_draw_text(fb, 40, 125, usb_ok ? "USB del SummerCart64: OK" : "USB no disponible");
     char l[64];

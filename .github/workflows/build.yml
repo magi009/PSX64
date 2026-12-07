@@ -106,8 +106,10 @@ jobs:
         run: |
           pip install pyserial pyinstaller numpy pillow glfw
           pyinstaller --onefile --console --collect-all glfw --name puente_pc tools/puente_pc.py
+          pyinstaller --onefile --noconsole --collect-all glfw --name puente_segundo_plano tools/puente_pc.py
           mkdir paquete
           copy dist\puente_pc.exe paquete\
+          copy dist\puente_segundo_plano.exe paquete\
           copy tools\puente_pc.py paquete\
           copy tools\sc64_drivers.bat paquete\
           copy tools\puente_automatico_instalar.bat paquete\
@@ -129,19 +131,24 @@ jobs:
           cp mesa/x64/*.dll .
           ls
           timeout 300 ./puente_pc.exe --probar ./swanstation_libretro.dll disco.cue 2>&1 | grep -v "env  47\|env  17\|env  15\|env  31\|env  55\|Program binary" | head -150
-      - name: Probar el puente automatico (instalar, parar, quitar)
+      - name: Probar el puente automatico (doble clic, parar, quitar)
         shell: bash
         run: |
-          mkdir auto && cp dist/puente_pc.exe auto/ && cd auto
-          ./puente_pc.exe --instalar-servicio < /dev/null
+          mkdir auto && cp dist/puente_pc.exe dist/puente_segundo_plano.exe auto/ && cd auto
+          ./puente_pc.exe < /dev/null
           sleep 8
           reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" //v "PSX64 Puente"
-          tasklist | grep -i puente_pc || (echo "el puente no quedó funcionando"; exit 1)
+          tasklist | grep -i puente_segundo_plano || (echo "el puente no quedó funcionando"; exit 1)
           cat puente_registro.txt
-          ./puente_pc.exe < /dev/null | head -5
+          echo "--- segundo doble clic:"
+          ./puente_pc.exe < /dev/null
+          echo "--- ventana (pausa el de fondo y lo vuelve a poner):"
+          timeout 10 ./puente_pc.exe --ventana < /dev/null || true
+          sleep 4
+          tasklist | grep -i puente_ || true
           ./puente_pc.exe --quitar-servicio < /dev/null
           sleep 4
-          if tasklist | grep -i puente_pc; then echo "no se paró"; exit 1; fi
+          if tasklist | grep -i puente_segundo_plano; then echo "no se paró"; exit 1; fi
           cat puente_registro.txt
       - name: Comprobar la sintaxis de PowerShell de sc64_drivers.bat
         shell: powershell
