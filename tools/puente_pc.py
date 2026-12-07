@@ -295,6 +295,8 @@ OPCIONES = [
     ("salida", "Imagen enviada", ["auto", "320x16", "640x8", "320x8", "640x16"],
      ["Automática (320x240 16 bits)", "320x240 16 bits", "640x240 8 bits (más detalle, menos color)",
       "320x240 8 bits (más fluido, menos color)", "640x240 16 bits (lento)"], False),
+    ("envio", "Envío a la consola", ["rapido", "exacto", "clasico"],
+     ["60 fps (auto: sólo lo que cambia)", "Sin pérdidas (sólo lo que cambia)", "Clásico (imagen entera)"], False),
     ("escalado", "Escalado en el PC", ["lanczos", "box", "bilinear"],
      ["Lanczos (nítido)", "Promedio (suave)", "Bilineal"], False),
     ("fxaa", "Suavizar bordes (FXAA)", [False, True], ["No", "Sí"], False),
@@ -304,7 +306,7 @@ OPCIONES = [
 ]
 CONFIG_DEFECTO = {"nucleo": "swan", "res3d": 4, "texfiltro": "bilinear", "truecolor": True, "pgxp": True,
                   "msaa": 1, "tramado": False, "salida": "auto", "escalado": "lanczos", "fxaa": False,
-                  "nitidez": 1, "filtro": 1, "colchon": 2}
+                  "nitidez": 1, "filtro": 1, "colchon": 2, "envio": "rapido"}
 
 
 def base_dir():
@@ -1204,6 +1206,120 @@ def encode(img, bits):
     return 1, w, h, tl.astype(">u2").tobytes() + q.tobytes()
 
 
+BAND_H = 8
+KEYFRAME = 0xFFFFFFFF
+BUDGET_60 = 95_000          # bytes por imagen que caben en 1/60 s (cable + cartucho)
+
+
+def to5551(img):
+    c = np.asarray(img, dtype=np.uint16)
+    return (((c[..., 0] >> 3) << 11) | ((c[..., 1] >> 3) << 6) | ((c[..., 2] >> 3) << 1) | 1).astype(np.uint16)
+
+
+def _pal_bytes(pal, n):
+    p = np.zeros(n, dtype=">u2")
+    p[:len(pal)] = pal
+    return p.tobytes()
+
+
+def _pad_idx(idx):
+    return idx.astype(np.uint8).tobytes()
+
+
+# Bits que se quitan a (rojo, verde, azul) hasta que la franja tenga <= 256 colores.
+# El color de cada grupo es la MEDIA de sus puntos, así el error medio es pequeño.
+_STEPS = [(1, 0, 1), (1, 1, 1), (2, 1, 2), (2, 2, 2), (3, 2, 3), (3, 3, 3), (4, 3, 4)]
+
+
+def reduce_band(blk):
+    """256 colores para una franja de 16 bits, rápido (sin cuantizador lento)."""
+    r = ((blk >> 11) & 31).ravel()
+    g = ((blk >> 6) & 31).ravel()
+    bl = ((blk >> 1) & 31).ravel()
+    for sr, sg, sb in _STEPS:
+        key = ((r >> sr) << 10) | ((g >> sg) << 5) | (bl >> sb)
+        occ = np.bincount(key, minlength=32768)
+        if np.count_nonzero(occ) <= 256:
+            break
+    lut = np.cumsum(occ > 0) - 1
+    inv = lut[key]
+    nu = int(lut[-1]) + 1
+    n = np.bincount(inv, minlength=nu).astype(np.float64)
+    mr = np.bincount(inv, weights=r, minlength=nu) / n
+    mg = np.bincount(inv, weights=g, minlength=nu) / n
+    mb = np.bincount(inv, weights=bl, minlength=nu) / n
+    tl = np.zeros(256, dtype=np.uint16)
+    tl[:nu] = ((np.rint(mr).astype(np.uint16) << 11) | (np.rint(mg).astype(np.uint16) << 6)
+               | (np.rint(mb).astype(np.uint16) << 1) | 1)
+    return tl, inv.reshape(blk.shape)
+
+
+class BandEncoder:
+    """Formato 2: franjas de 8 líneas; sólo se mandan las que cambiaron y cada
+    una de la forma más corta (16 colores, 256 colores o 16 bits). En modo
+    '60 fps', si una imagen no cabe en el presupuesto, las franjas de 16 bits
+    con más colores pasan a 256 colores (con pérdida leve) hasta que quepa."""
+
+    def __init__(self):
+        self.prev = None
+        self.count = 0
+        self.lossy = 0
+
+    def reset(self):
+        self.prev = None
+
+    def encode(self, img, budget=None):
+        cur = to5551(img)
+        h, w = cur.shape
+        key = self.prev is None or self.prev.shape != cur.shape or self.count % 600 == 0
+        self.count += 1
+        nb = (h + BAND_H - 1) // BAND_H
+        bands = []                            # [kind, data, rows]
+        out = cur.copy()
+        for b in range(nb):
+            y = b * BAND_H
+            blk = cur[y:y + BAND_H]
+            if not key and np.array_equal(blk, self.prev[y:y + BAND_H]):
+                bands.append([0, b"", blk.shape[0]])
+                continue
+            u, inv = np.unique(blk, return_inverse=True)
+            inv = inv.reshape(blk.shape)
+            if len(u) <= 16:
+                idx = inv.astype(np.uint8)
+                packed = (idx[:, 0::2] << 4) | idx[:, 1::2]
+                bands.append([3, _pal_bytes(u, 16) + packed.tobytes(), blk.shape[0]])
+            elif len(u) <= 256:
+                bands.append([2, _pal_bytes(u, 256) + inv.astype(np.uint8).tobytes(), blk.shape[0]])
+            else:
+                bands.append([1, blk.astype(">u2").tobytes(), blk.shape[0]])
+        if budget:
+            total = sum(len(d) for _, d, _ in bands)
+            raw = [b for b in range(nb) if bands[b][0] == 1]
+            self.lossy = 0
+            for b in raw:                     # de arriba abajo: igual de malas todas
+                if total <= budget:
+                    break
+                y = b * BAND_H
+                blk = cur[y:y + BAND_H]
+                tl, idx = reduce_band(blk)
+                data = tl.astype(">u2").tobytes() + _pad_idx(idx)
+                total += len(data) - len(bands[b][1])
+                bands[b] = [2, data, blk.shape[0]]
+                out[y:y + BAND_H] = tl[idx]                        # lo que verá la consola
+                self.lossy += 1
+        desc = bytearray()
+        body = bytearray()
+        dlen = (nb * 4 + 7) & ~7
+        for kind, data, rows in bands:
+            off = dlen + len(body)
+            desc += struct.pack(">I", (kind << 24) | ((off >> 3) if kind else 0))
+            body += data
+            body += b"\0" * (-len(body) % 8)
+        desc += b"\0" * (dlen - len(desc))
+        self.prev = out
+        return 2, w, h, bytes(desc + body), KEYFRAME if key else None
+
+
 class Streamer:
     """Manda a la consola la imagen más reciente (sin pisar casillas que aún
     no ha leído; las viejas se descartan) y el sonido, de forma continua."""
@@ -1220,8 +1336,13 @@ class Streamer:
         self.sent = self.bytes = self.dropped = 0
         self.sent_at = {}
         self.osd_text, self.osd_until = "", 0.0
+        self.benc = BandEncoder()
+        self.ready = None                    # imagen ya preparada, lista para enviar
+        self.key_seq = None                  # número de la última imagen completa enviada
         self.th = threading.Thread(target=self._run, daemon=True)
         self.th.start()
+        self.th2 = threading.Thread(target=self._encode_loop, daemon=True)
+        self.th2.start()
 
     def submit_raw(self, raw):
         self._submit(("raw", raw))
@@ -1251,7 +1372,7 @@ class Streamer:
             if self.latest is not None:
                 self.dropped += 1
             self.latest = item
-            self.cv.notify()
+            self.cv.notify_all()
 
     def add_audio(self, data):
         with self.cv:
@@ -1283,30 +1404,15 @@ class Streamer:
         self.sc.drop_responses()
         return True
 
-    def _run(self):
-        warned = 0.0
+    def _encode_loop(self):
+        """Prepara la siguiente imagen mientras la anterior viaja a la consola."""
         while True:
             with self.cv:
-                while self.latest is None and len(self.audio) < 2940 and not self.stop:
+                while (self.latest is None or self.ready is not None) and not self.stop:
                     self.cv.wait(0.01)
                 if self.stop:
                     return
-            if len(self.audio) >= 4:
-                self._flush_audio()
-            if self.latest is None:
-                continue
-            t0 = time.time()
-            while self.n - self.state["shown"] > self.cfg["colchon"] and not self.stop:
-                if len(self.audio) >= 2940:
-                    self._flush_audio()      # el sonido no espera a la imagen
-                if time.time() - t0 > 3 and time.time() - warned > 3:
-                    print("La consola no responde: ¿está abierta puente.z64?")
-                    warned = time.time()
-                time.sleep(0.001)
-            with self.cv:
                 item, self.latest = self.latest, None
-            if item is None:
-                continue
             t_prep = time.perf_counter()
             try:
                 if item[0] == "raw":
@@ -1314,7 +1420,20 @@ class Streamer:
                     img = self._draw_osd(img)
                 else:
                     img, bits = item[1], 16
-                fmt, w, h, payload = encode(img, bits)
+                bands = self.cfg.get("envio", "rapido") != "clasico"
+                if bands:
+                    # la consola pide una imagen completa: mandarla, salvo que ya
+                    # vaya una de camino que la consola todavía no ha visto
+                    if self.state.get("need_key") and (self.key_seq is None or self.state["shown"] >= self.key_seq):
+                        self.benc.reset()
+                        self.key_seq = float("inf")       # hasta que salga
+                    budget = BUDGET_60 if self.cfg.get("envio", "rapido") == "rapido" else None
+                    fmt, w, h, payload, key = self.benc.encode(img, budget)
+                    res = (fmt, w, h, payload, key is not None, True)
+                else:
+                    self.benc.reset()
+                    fmt, w, h, payload = encode(img, bits)
+                    res = (fmt, w, h, payload, False, False)
             except Exception as e:
                 self.bad = getattr(self, "bad", 0) + 1
                 if self.bad in (1, 10) or self.bad % 600 == 0:
@@ -1323,11 +1442,46 @@ class Streamer:
             self.bad = 0
             self.prep_t = getattr(self, "prep_t", 0.0) + time.perf_counter() - t_prep
             self.prep_n = getattr(self, "prep_n", 0) + 1
-            t_send = time.perf_counter()
+            with self.cv:
+                self.ready = res
+                self.cv.notify_all()
+
+    def _run(self):
+        warned = 0.0
+        while True:
+            with self.cv:
+                while self.ready is None and len(self.audio) < 2940 and not self.stop:
+                    self.cv.wait(0.01)
+                if self.stop:
+                    return
+            if len(self.audio) >= 4:
+                self._flush_audio()
+            if self.ready is None:
+                continue
+            bands = self.ready[5]
+            ahead = 1 if bands else self.cfg["colchon"]     # por bandas: nunca saltarse una
+            t0 = time.time()
+            while self.n - self.state["shown"] > ahead and not self.stop:
+                if len(self.audio) >= 2940:
+                    self._flush_audio()      # el sonido no espera a la imagen
+                if time.time() - t0 > 3 and time.time() - warned > 3:
+                    print("La consola no responde: ¿está abierta puente.z64?")
+                    warned = time.time()
+                time.sleep(0.0005)
+            with self.cv:
+                res, self.ready = self.ready, None
+                self.cv.notify_all()
+            if res is None:
+                continue
+            fmt, w, h, payload, is_key, bands = res
             n = self.n
+            if is_key:
+                self.key_seq = n
+            base = (KEYFRAME if is_key else (n - 1) & 0xFFFFFFFF) if bands else 0
+            t_send = time.perf_counter()
             self.sc.send(b"M", SLOT0 + (n % NSLOTS) * SLOT_SIZE, len(payload), payload)
             self.sc.send(b"M", HDR, 32, struct.pack(">IIIIIIII", MAGIC, n, w, h, fmt,
-                                                     int(self.cfg["filtro"]), self.aud_wp, 0))
+                                                     int(self.cfg["filtro"]), self.aud_wp, base))
             self.sc.drop_responses()
             self.send_t = getattr(self, "send_t", 0.0) + time.perf_counter() - t_send
             self.sent_at[n] = time.perf_counter()
@@ -1344,7 +1498,7 @@ class Streamer:
     def close(self):
         with self.cv:
             self.stop = True
-            self.cv.notify()
+            self.cv.notify_all()
 
 
 # ---------------------------------------------------------------------------
@@ -2175,7 +2329,8 @@ def run_session(sc, dev, args, cfg, global_quit, done_ev):
             sx, sy = (stick >> 8) & 0xFF, stick & 0xFF
             state["sx"] = sx - 256 if sx & 0x80 else sx
             state["sy"] = sy - 256 if sy & 0x80 else sy
-            state["fps"] = fps
+            state["need_key"] = bool(fps & 0x80000000)
+            state["fps"] = fps & 0x7FFFFFFF
             state["msgs"] += 1
 
     sc.on_data = on_data

@@ -54,6 +54,8 @@ static void on_vi(void) { vi_count++; }
 /* ------------------------------------------------------------------ */
 static uint32_t usb_us;
 
+static bool need_key;                            /* (ver "bandas" más abajo) */
+
 static void send_status(uint32_t shown, uint32_t fps)
 {
     uint64_t t0 = get_ticks_us();
@@ -63,7 +65,7 @@ static void send_status(uint32_t shown, uint32_t fps)
     msg[0] = shown;
     msg[1] = b.raw;
     msg[2] = ((uint32_t)(uint8_t)in.stick_x << 8) | (uint8_t)in.stick_y;
-    msg[3] = fps;
+    msg[3] = fps | (need_key ? 0x80000000u : 0);     /* bit 31: mándame una imagen completa */
     usb_write(DATATYPE_RAWBINARY, msg, sizeof(msg));   /* la N64 ya es big-endian */
     usb_us = (uint32_t)(get_ticks_us() - t0);
 }
@@ -90,9 +92,119 @@ static char overlay_line[128];
 static bool overlay_on = true;
 #define FONT_ID 1
 
-static bool draw_frame(surface_t *fb, uint32_t slot, uint32_t w, uint32_t h, uint32_t fmt,
-                       uint32_t filter, uint32_t *dma_us)
+/* ------------------------------------------------------------------ */
+/* Formato 2 ("bandas"): la imagen se parte en franjas de 8 líneas y el PC  */
+/* sólo manda las que cambiaron, cada una de la forma más corta posible:   */
+/*   0 = igual que antes (0 bytes)                                          */
+/*   1 = 16 bits tal cual                                                   */
+/*   2 = 256 colores: paleta de 512 bytes + 1 byte por punto                */
+/*   3 = 16 colores: paleta de 32 bytes + medio byte por punto              */
+/* La consola guarda la imagen entera en "canvas": las franjas de 16 bits  */
+/* van directas ahí por DMA y las de paleta las pinta el RDP.              */
+/* hdr[7] dice sobre qué imagen va el cambio; si no es la que tenemos,      */
+/* pedimos una imagen completa (bit 31 del aviso al PC).                    */
+/* ------------------------------------------------------------------ */
+#define BAND_H 8
+#define KEYFRAME 0xFFFFFFFFu
+static surface_t canvas;
+static uint32_t canvas_seq = KEYFRAME;
+static bool need_key = true;
+
+static bool apply_bands(uint32_t slot, uint32_t w, uint32_t h, uint32_t seq, uint32_t base,
+                        uint32_t *dma_us)
 {
+    if (w == 0 || h == 0 || w > 640 || h > 480 || (w & 1)) return false;
+    if (canvas.buffer == NULL || canvas.width != w || canvas.height != h) {
+        if (base != KEYFRAME) { need_key = true; return false; }
+        rspq_wait();
+        if (canvas.buffer) surface_free(&canvas);
+        canvas = surface_alloc(FMT_RGBA16, w, h);
+        canvas_seq = KEYFRAME;
+    }
+    if (base != KEYFRAME && base != canvas_seq) { need_key = true; return false; }
+
+    uint32_t nb = (h + BAND_H - 1) / BAND_H;
+    uint32_t desc_bytes = (nb * 4 + 7) & ~7u;
+    rspq_wait();                               /* el RDP ya no usa canvas ni el búfer */
+    uint8_t *st = tex_bufs[0];
+    uint64_t t0 = get_ticks_us();
+    dma_read(st, SLOT_ADDR(slot), desc_bytes);
+    uint32_t d[64];
+    memcpy(d, st, nb * 4);
+
+    /* 1) traer los datos: 16 bits directo al canvas, paletas al búfer */
+    for (uint32_t b = 0; b < nb; b++) {
+        uint32_t kind = d[b] >> 24, off = (d[b] & 0xFFFFFF) << 3;
+        uint32_t y = b * BAND_H, rows = (h - y < BAND_H) ? h - y : BAND_H;
+        if (kind == 1) {
+            uint32_t bytes = w * rows * 2, b2 = b + 1;
+            while (b2 < nb && (d[b2] >> 24) == 1 &&            /* juntar franjas seguidas */
+                   ((d[b2] & 0xFFFFFF) << 3) == off + bytes) {
+                uint32_t r2 = (h - b2 * BAND_H < BAND_H) ? h - b2 * BAND_H : BAND_H;
+                bytes += w * r2 * 2;
+                b2++;
+            }
+            dma_read((uint8_t *)canvas.buffer + y * canvas.stride, SLOT_ADDR(slot) + off, bytes);
+            b = b2 - 1;
+        } else if (kind == 2) {
+            dma_read(st + off, SLOT_ADDR(slot) + off, 512 + w * rows);
+        } else if (kind == 3) {
+            dma_read(st + off, SLOT_ADDR(slot) + off, 32 + w * rows / 2);
+        }
+    }
+    *dma_us = (uint32_t)(get_ticks_us() - t0);
+
+    /* 2) el RDP pinta las franjas de paleta dentro del canvas */
+    bool any = false;
+    for (uint32_t b = 0; b < nb; b++) {
+        uint32_t kind = d[b] >> 24, off = (d[b] & 0xFFFFFF) << 3;
+        if (kind != 2 && kind != 3) continue;
+        uint32_t y = b * BAND_H, rows = (h - y < BAND_H) ? h - y : BAND_H;
+        if (!any) {
+            rdpq_attach(&canvas, NULL);
+            rdpq_set_mode_copy(false);
+            rdpq_mode_tlut(TLUT_RGBA16);
+            any = true;
+        }
+        surface_t s;
+        if (kind == 2) {
+            rdpq_tex_upload_tlut((uint16_t *)(st + off), 0, 256);
+            s = surface_make(st + off + 512, FMT_CI8, w, rows, w);
+        } else {
+            rdpq_tex_upload_tlut((uint16_t *)(st + off), 0, 16);
+            s = surface_make(st + off + 32, FMT_CI4, w, rows, w / 2);
+        }
+        rdpq_tex_blit(&s, 0, y, NULL);
+    }
+    if (any) rdpq_detach();
+    canvas_seq = seq;
+    need_key = false;
+    return true;
+}
+
+static bool draw_frame(surface_t *fb, uint32_t slot, uint32_t w, uint32_t h, uint32_t fmt,
+                       uint32_t filter, uint32_t *dma_us, uint32_t seq, uint32_t base)
+{
+    if (fmt == 2) {
+        /* si no se pudo aplicar (falta la imagen completa), se repite la anterior */
+        if (!apply_bands(slot, w, h, seq, base, dma_us) && canvas.buffer == NULL) return false;
+        w = canvas.width; h = canvas.height;
+        rdpq_attach(fb, NULL);
+        rdpq_set_mode_standard();
+        rdpq_mode_filter(filter ? FILTER_BILINEAR : FILTER_POINT);
+        rdpq_tex_blit(&canvas, 0, 0, &(rdpq_blitparms_t){
+            .scale_x = (float)SCR_W / (float)w,
+            .scale_y = (float)SCR_H / (float)h,
+            .filtering = filter != 0,
+        });
+        if (overlay_on) {
+            rdpq_set_mode_fill(RGBA32(0, 0, 0, 255));
+            rdpq_fill_rectangle(0, 0, SCR_W, 10);
+            rdpq_text_printf(NULL, FONT_ID, 2, 8, "%s", overlay_line);
+        }
+        rdpq_detach_show();
+        return true;
+    }
     if (w == 0 || h == 0 || w > 640 || h > 480) return false;
     uint32_t bytes = fmt == 1 ? 512 + w * h : w * h * 2;
     if (bytes > MAX_TEX_BYTES) return false;
@@ -323,11 +435,11 @@ int main(void)
             snprintf(overlay_line, sizeof(overlay_line),
                      "PUENTE %lu img/s  %lux%lu %s %s  bus %lu us  usb %lu us  audio %lu ms cortes %lu/%lu%s",
                      (unsigned long)fps, (unsigned long)hdr[2], (unsigned long)hdr[3],
-                     hdr[4] == 1 ? "8b" : "16b", hdr[5] ? "suave" : "nitido",
+                     hdr[4] == 2 ? "bandas" : hdr[4] == 1 ? "8b" : "16b", hdr[5] ? "suave" : "nitido",
                      (unsigned long)dma_us, (unsigned long)usb_us,
                      (unsigned long)(fifo_fill() * 1000u / 44100u), (unsigned long)aud_underruns, (unsigned long)aud_restarts, usb_ok ? "" : " SIN USB");
             surface_t *fb = display_get();
-            if (!draw_frame(fb, seq % NSLOTS, hdr[2], hdr[3], hdr[4], hdr[5], &dma_us)) {
+            if (!draw_frame(fb, seq % NSLOTS, hdr[2], hdr[3], hdr[4], hdr[5], &dma_us, seq, hdr[7])) {
                 graphics_fill_screen(fb, 0);
                 display_show(fb);
             }
